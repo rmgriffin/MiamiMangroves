@@ -1050,6 +1050,11 @@ I<-I %>%
     .default = park
   )) 
 
+
+# Flickr and twitter data ------------------------------------------------
+SMP<-st_read("Data/InVESTflickrtwitter/PUD_results.gpkg")
+SMT<-st_read("Data/InVESTflickrtwitter/TUD_results.gpkg")
+
 # GIS data ---------------------------------------------------------------
 # Mangroves
 
