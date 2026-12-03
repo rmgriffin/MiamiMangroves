@@ -23,7 +23,7 @@ rm(pkgs, missing)
 
 
 # Load data --------------------------------------------------------------
-source("Travel_demand_count.R")
+source("Visitation_comparison.R")
 
 # Park summaries ---------------------------------------------------------
 site_summary<-rum_results$data$site_attributes |>
@@ -1498,17 +1498,18 @@ local({ # Frequency model fit - ################## revisit this with alt specifi
 })
 
 
-
-
 local({ # One-hectare mangrove restoration welfare
+
   cap<-20
 
   d<-rum_results$tables$site_marginals |>
     filter(
       !is.na(mangrove_welfare_1ha),
+      !is.na(linked_annual_dollars_1ha),
       calibrated_site_visitor_days>0
     ) |>
     arrange(desc(abs(linked_annual_dollars_1ha))) |>
+    slice_head(n=15) |>
     mutate(
       site_label=paste0(
         stringr::str_to_title(site_name),
@@ -1531,21 +1532,21 @@ local({ # One-hectare mangrove restoration welfare
         mangrove_welfare_1ha="Mangroves",
         canopy_welfare_1ha="Tree canopy"
       ),
-      measure="A. Annual welfare ($)"
+      panel="A. Annual welfare ($)"
     )
 
   net<-bind_rows(
     d |>
       transmute(
         site,
-        measure="A. Annual welfare ($)",
+        panel="A. Annual welfare ($)",
         value=linked_annual_dollars_1ha,
         offscale=FALSE
       ),
     d |>
       transmute(
         site,
-        measure="B. Welfare per calibrated park visitor-day ($)",
+        panel="B. Welfare per calibrated park visitor-day ($)",
         value=pmax(-cap,pmin(cap,welfare_per_visit)),
         offscale=abs(welfare_per_visit)>cap
       )
@@ -1562,51 +1563,53 @@ local({ # One-hectare mangrove restoration welfare
     pull(label)
 
   d<-ggplot() +
-    geom_hline(yintercept=0,linetype="dashed",color="grey60") +
+    geom_vline(xintercept=0,linetype="dashed",color="grey60") +
     geom_col(
       data=components,
-      aes(x=site,y=value,fill=component),
-      width=0.7
+      aes(x=value,y=site,fill=component),
+      orientation="y",
+      width=.7
     ) +
     geom_point(
       data=net |> filter(!offscale),
-      aes(x=site,y=value),
+      aes(x=value,y=site),
       size=2,
       color="black"
     ) +
     geom_point(
       data=net |> filter(offscale),
-      aes(x=site,y=value),
+      aes(x=value,y=site),
       shape=18,
       size=3,
       color="black"
     ) +
-    facet_wrap(~measure,nrow=1,scales="free") +
-    coord_flip() +
-    scale_x_discrete(drop=FALSE) +
+    facet_grid(.~panel,scales="free_x") +
+    scale_y_discrete(drop=FALSE) +
     scale_fill_manual(
       values=c("Mangroves"="#B46B55","Tree canopy"="#399980")
     ) +
-    scale_y_continuous(
+    scale_x_continuous(
       labels=scales::label_dollar(
-        accuracy=0.01,
+        accuracy=.01,
         scale_cut=scales::cut_short_scale()
       )
     ) +
     labs(
       title="Recreational welfare effects of mangrove restoration",
       subtitle="One additional hectare at each park; parentheses show calibrated annual visitor-days",
-      x=NULL,
-      y="Change in recreational welfare",
+      x="Change in recreational welfare",
+      y=NULL,
       fill=NULL,
       caption=paste0(
-        "Panel B capped at ±$20 for display. Diamonds indicate off-scale values",
+        "Sites selected and ranked by absolute annual welfare effect. ",
+        "Panel B capped at ±$20; diamonds indicate off-scale estimates",
         if (length(offscale_labels)>0) {
           paste0(": ",paste(offscale_labels,collapse="; "))
         } else {
           ""
         },
-        ".\nAnnual welfare incorporates destination substitution and trip-frequency responses for top 15 affected parks. Per-visit values use baseline calibrated visitor-days at the affected park. Point estimates; no confidence intervals shown."
+        ".\nAnnual welfare includes destination substitution and trip-frequency responses. ",
+        "Point estimates; no confidence intervals shown."
       )
     ) +
     theme_minimal(base_size=11) +
@@ -1615,12 +1618,12 @@ local({ # One-hectare mangrove restoration welfare
       strip.text=element_text(face="bold"),
       panel.grid.minor=element_blank(),
       legend.position="bottom",
-      plot.caption=element_text(hjust=0)
+      plot.caption=element_text(hjust=0),
+      panel.spacing.x=grid::unit(1.5,"lines")
     )
 
   print(d)
 })
-
 
 local({ # Welfare decomposition of mangrove restoration
   d<-rum_results$tables$site_responses |>
@@ -1719,7 +1722,133 @@ local({ # Welfare decomposition of mangrove restoration
   print(d)
 })
 
+# Twitter/flickr comparisions -----------------------------------------------------
+local({ # Mangrove associations across visitation models
+  labels<-c(
+    rum="Mobile device RUM",
+    device="Mobile device PPML",
+    calibrated="Calibrated mobile device PPML",
+    social="Social media PPML (parks)",
+    grid="Social media PPML (grid)"
+  )
+  d<-visitation_comparison$effects |>
+    mutate(
+      model=factor(unname(labels[model]),levels=rev(unname(labels))),
+      specification=factor(
+        specification,
+        levels=c("Presence","Extent"),
+        labels=c("Presence: absent to present","Extent: 0 to 1 ha")
+      )
+    )
+  print(
+    ggplot(d,aes(x=percent_change,y=model))+
+      geom_vline(xintercept=0,linetype="dashed",color="grey50")+
+      geom_segment(aes(x=ci_low,xend=ci_high,yend=model),linewidth=.6)+
+      geom_point(size=2.8)+
+      facet_wrap(~specification,nrow=1)+
+      scale_x_continuous(labels=\(x) paste0(x,"%"))+
+      labs(
+        x="Estimated relative difference (%)",
+        y=NULL,
+        caption=paste(
+          "95% confidence intervals. RUM estimates are conditional choice-odds ratios minus one;",
+          "aggregate PPML estimates are expected visitation or index ratios minus one.",
+          sep="\n"
+        )
+      )+
+      theme_bw()+
+      theme(
+        panel.grid.major.y=element_blank(),
+        panel.grid.minor=element_blank(),
+        strip.background=element_blank(),
+        strip.text=element_text(face="bold"),
+        plot.caption=element_text(hjust=0)
+      )
+  )
+})
 
+local({ # Comparative visitation regression table
+  labels<-c(
+    "(Intercept)"="Intercept",
+    travel_cost_dollars="Round-trip travel cost ($)",
+    mangrove_presence="Mangroves present",
+    log_mangrove_ha="Log(1 + mangrove ha)",
+    log_beach_ha="Log(1 + beach ha)",
+    tree_canopy_pct="Tree canopy (%)",
+    impervious_pct="Impervious cover (%)",
+    log_park_area="Log(park ha)",
+    sports_facilities="Sports facilities present",
+    marine_waterfront="Marine waterfront"
+  )
+  fmt<-function(x) {
+    ifelse(abs(x)<.01 & x!=0,sprintf("%.5f",x),
+           ifelse(abs(x)<.1 & x!=0,sprintf("%.4f",x),sprintf("%.3f",x)))
+  }
+  d<-purrr::imap_dfr(visitation_comparison$models,\(fits,specification) {
+    coefficients<-purrr::imap_dfr(fits,\(fit,model) {
+      ct<-fixest::coeftable(fit)
+      tibble(
+        term=rownames(ct),
+        estimate=as.numeric(ct[,1]),
+        se=as.numeric(ct[,2]),
+        p_value=as.numeric(ct[,4]),
+        model=model
+      )
+    }) |>
+      mutate(
+        stars=case_when(
+          p_value<.001~"***",
+          p_value<.01~"**",
+          p_value<.05~"*",
+          TRUE~""
+        ),
+        cell=paste0(fmt(estimate),stars," (",fmt(se),")")
+      ) |>
+      select(term,model,cell) |>
+      pivot_wider(names_from=model,values_from=cell)
+    rows<-names(labels)
+    rows<-rows[rows %in% coefficients$term]
+    obs<-tibble(term=c("Origin CBG fixed effects","Observations"))
+    for (model in names(fits)) {
+      obs[[model]]<-c(
+        if (model=="rum") "Yes" else "No",
+        scales::comma(stats::nobs(fits[[model]]),accuracy=1)
+      )
+    }
+    tibble(term=rows) |>
+      left_join(coefficients,by="term") |>
+      bind_rows(obs) |>
+      mutate(
+        specification=specification,
+        Characteristic=coalesce(unname(labels[term]),term)
+      ) |>
+      select(specification,Characteristic,rum,device,calibrated,social,grid)
+  }) |>
+    gt::gt(groupname_col="specification") |>
+    gt::cols_label(
+      rum="Mobile RUM",
+      device="Mobile PPML",
+      calibrated="Calibrated mobile PPML",
+      social="Social media PPML (parks)",
+      grid="Social media PPML (grid)"
+    ) |>
+    gt::sub_missing(missing_text="") |>
+    gt::cols_align("right",columns=-Characteristic) |>
+    project_table(
+      title="Comparative models of park and landscape visitation",
+      note=paste(
+        "Mobile data: 2024. Social media: 2012–2017 annual-average Flickr and Twitter user-days,",
+        "normalized separately and combined with equal platform weights.",
+        "All models use PPML. RUM observations are CBG–park pairs, with standard errors clustered",
+        "by CBG and park; aggregate models use park or hexagon observations and heteroskedasticity-robust",
+        "standard errors. Grid sports facilities indicate overlap with a park containing sports facilities;",
+        "grid waterfront indicates shoreline intersecting or no more than 5 m from the cell. Equal grid cell area is",
+        "absorbed by the intercept. Blank cells indicate omitted or dropped terms.",
+        "* p < 0.05; ** p < 0.01; *** p < 0.001."
+      )
+    )
+  print(d)
+})
 
 
 
