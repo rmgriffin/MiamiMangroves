@@ -22,7 +22,8 @@ flowchart LR
     G["Airport_calibration.R"]
   end
   subgraph analysis[Analysis]
-    F["Travel_demand.R"]   
+    F["Travel_demand.R"]
+    I["Visitation_comparison.R"]   
   end
     subgraph figures[Figures and Tables]
     H["Figures_tables.R"]
@@ -32,7 +33,8 @@ flowchart LR
   D --> E
   G --> F
   E --> G
-  F --> H
+  F --> I
+  I --> H
   dataprep -.-> data
 
 ```
