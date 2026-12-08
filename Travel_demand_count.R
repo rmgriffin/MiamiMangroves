@@ -32,7 +32,6 @@ travel_cost_params <- list(
 
 analysis_year <- 2024L
 fit_origin_sample <- NULL  # NULL uses all eligible origins.
-calculate_site_marginals <- TRUE
 n_threads <- max(1L, parallel::detectCores(logical = FALSE) - 2L)
 cache_dir <- "Data/intermediate"
 counts_path <- file.path(cache_dir, paste0("cbg_site_visits_", analysis_year, ".parquet"))
@@ -366,6 +365,9 @@ fit_site_choice <- function(mangrove_term, controls = character(), data = cbg_si
 
   b <- stats::coef(fit)
 
+  if (!isTRUE(fit$convStatus) || stats::nobs(fit)!=nrow(data)) {
+    stop("Incomplete or nonconverged destination-choice fit.")
+  }
   if (!all(rhs %in% names(b))) {
     stop("Omitted site-choice coefficients: ",
          paste(setdiff(rhs, names(b)), collapse = ", "))
@@ -379,695 +381,481 @@ fit_site_choice <- function(mangrove_term, controls = character(), data = cbg_si
   fit
 }
 
-# Full destination-choice specifications
-m_site_presence <- fit_site_choice("mangrove_presence", site_controls)
-m_site_extent <- fit_site_choice("log_mangrove_ha", site_controls)
-
-# Park-area functional form sensitivity
-m_site_extent_quadratic <- fixest::fepois(
-  device_visitor_days ~ travel_cost_dollars + log_mangrove_ha +
-    log_beach_ha + tree_canopy_pct + impervious_pct +
-    log_park_area + I(log_park_area^2) +
-    sports_facilities + marine_waterfront |
-    CENSUS_BLOCK_GROUP_ID,
-  data = cbg_site_model,
-  vcov = ~ CENSUS_BLOCK_GROUP_ID + FEATUREID,
-  nthreads = n_threads,
-  lean = TRUE
+# Full destination-choice specification and staged controls
+mangrove_joint<-c("mangrove_presence","log_mangrove_ha")
+stopifnot(all(site_attributes$mangrove_presence==as.integer(site_attributes$mangrove_ha>0)))
+m_site_joint<-fit_site_choice(mangrove_joint,site_controls)
+m_site_progression<-list(
+  "Travel cost"=fit_site_choice(mangrove_joint),
+  "Park area"=fit_site_choice(mangrove_joint,"log_park_area"),
+  "Full model"=m_site_joint
 )
 
-# Nested specification comparisons
-m_site_progression <- list(
-  Presence = list(
-    "Travel cost" = fit_site_choice("mangrove_presence"),
-    "Park area" = fit_site_choice(
-      "mangrove_presence",
-      "log_park_area"
-    ),
-    "Full model" = m_site_presence
-  ),
-  Extent = list(
-    "Travel cost" = fit_site_choice("log_mangrove_ha"),
-    "Park area" = fit_site_choice(
-      "log_mangrove_ha",
-      "log_park_area"
-    ),
-    "Full model" = m_site_extent
-  )
-)
+# Utility, accessibility and restoration changes
+systematic_utility<-function(fit,data) {
+  b<-coef(fit)
+  stopifnot(all(names(b) %in% names(data)),all(is.finite(b)))
+  V<-numeric(nrow(data))
+  for(term in names(b)) V<-V+unname(b[[term]])*data[[term]]
+  V
+}
 
-bp <- stats::coef(m_site_presence)
-be <- stats::coef(m_site_extent)
+mangrove_basis<-function(area,park_area,terms) {
+  cbind(
+    mangrove_presence=as.numeric(area>0),
+    log_mangrove_ha=log1p(area),
+    mangrove_ha=area,
+    mangrove_share=area/park_area
+  )[,terms,drop=FALSE]
+}
+
+mangrove_change<-function(b,area,park_area,increment=1) {
+  terms<-intersect(c(mangrove_joint,"mangrove_ha","mangrove_share"),names(b))
+  as.numeric((mangrove_basis(area+increment,park_area,terms)-
+                mangrove_basis(area,park_area,terms)) %*% b[terms])
+}
+
+linked_welfare<-function(visits,gamma,delta_iv) {
+  if(abs(gamma)<1e-10) visits*delta_iv else visits*expm1(gamma*delta_iv)/gamma
+}
+
+joint_mangrove_p<-function(fit) {
+  if(!all(mangrove_joint %in% names(coef(fit)))) return(NA_real_)
+  tryCatch({
+    test<-fixest::wald(fit,keep="^(mangrove_presence|log_mangrove_ha)$",print=FALSE)
+    stopifnot(length(test[["p"]])==1L,is.finite(test[["p"]]),test[["df1"]]==2L)
+    as.numeric(test[["p"]])
+  },error=function(e) {
+    warning("Joint mangrove Wald test unavailable: ",conditionMessage(e))
+    NA_real_
+  })
+}
 
 # Stage 1: inclusive values, excluding origin nuisance fixed effects ----
-cbg_site_model <- cbg_site_model %>%
-  mutate(
-    V_presence = unname(bp[["travel_cost_dollars"]]) * travel_cost_dollars +
-      unname(bp[["mangrove_presence"]]) * mangrove_presence,
-    V_extent = unname(be[["travel_cost_dollars"]]) * travel_cost_dollars +
-      unname(be[["log_mangrove_ha"]]) * log_mangrove_ha
-  )
-for (term in site_controls) {
-  cbg_site_model[["V_presence"]] <- cbg_site_model[["V_presence"]] +
-    unname(bp[[term]]) * cbg_site_model[[term]]
-  cbg_site_model[["V_extent"]] <- cbg_site_model[["V_extent"]] +
-    unname(be[[term]]) * cbg_site_model[[term]]
+cbg_site_model$V_joint<-systematic_utility(m_site_joint,cbg_site_model)
+
+make_annual<-function(data,fit) {
+  data |>
+    group_by(CENSUS_BLOCK_GROUP_ID) |>
+    summarise(
+      device_visitor_days=sum(device_visitor_days),
+      calibrated_visitor_days=sum(calibrated_visitor_days),
+      med_hh_income=first(med_hh_income),
+      IV_joint=max(V_joint)+log(sum(exp(V_joint-max(V_joint)))),
+      .groups="drop"
+    ) |>
+    inner_join(cbg_population,by="CENSUS_BLOCK_GROUP_ID") |>
+    mutate(
+      monetary_iv_joint=IV_joint/-unname(coef(fit)[["travel_cost_dollars"]]),
+      log_income=log(med_hh_income),
+      state_fips=substr(CENSUS_BLOCK_GROUP_ID,1,2)
+    )
 }
-iv_data <- cbg_site_model %>%
-  group_by(CENSUS_BLOCK_GROUP_ID) %>%
-  summarise(
-    max_presence = max(V_presence),
-    IV_presence = max_presence + log(sum(exp(V_presence - max_presence))),
-    max_extent = max(V_extent),
-    IV_extent = max_extent + log(sum(exp(V_extent - max_extent))),
-    .groups = "drop"
-  ) %>%
-  mutate(
-    monetary_iv_presence = IV_presence / -unname(bp[["travel_cost_dollars"]]),
-    monetary_iv_extent = IV_extent / -unname(be[["travel_cost_dollars"]])
-  ) %>%
-  dplyr::select(CENSUS_BLOCK_GROUP_ID, IV_presence, IV_extent,
-                monetary_iv_presence, monetary_iv_extent)
 
 # Stage 2: annual trip frequency ---------------------------------------
-cbg_annual <- cbg_site_model %>%
-  group_by(CENSUS_BLOCK_GROUP_ID) %>%
-  summarise(
-    device_visitor_days = sum(device_visitor_days),
-    calibrated_visitor_days = sum(calibrated_visitor_days),
-    med_hh_income = first(med_hh_income),
-    .groups = "drop"
-  ) %>%
-  inner_join(cbg_population, by = "CENSUS_BLOCK_GROUP_ID") %>%
-  inner_join(iv_data, by = "CENSUS_BLOCK_GROUP_ID") %>%
+cbg_annual<-make_annual(cbg_site_model,m_site_joint)
+stopifnot(
+  nrow(cbg_annual)==choice_set_coverage$origins,
+  all(is.finite(cbg_annual$calibrated_visitor_days)),
+  all(is.finite(cbg_annual$log_income)),
+  all(is.finite(cbg_annual$monetary_iv_joint)),
+  all(cbg_annual$cbg_population>0)
+)
+
+fit_frequency<-function(iv_term,data=cbg_annual) {
+  terms<-c(iv_term,"log_income")
+  fml<-reformulate(terms,response="calibrated_visitor_days")
+  y<-data$calibrated_visitor_days
+  offset<-log(data$cbg_population)
+  X<-as.matrix(data[,terms,drop=FALSE])
+  stopifnot(all(is.finite(X)),all(is.finite(y)),all(y>=0),
+            sum(y)>0,all(is.finite(offset)))
+
+  fit<-fixest::fepois(
+    fml,offset=~log(cbg_population),data=data,vcov="hetero",
+    nthreads=n_threads,glm.iter=100,lean=FALSE
+  )
+  valid_fit<-function(fit) {
+    !is.null(fit) && isTRUE(fit$convStatus) &&
+      nobs(fit)==nrow(data) &&
+      all(c("(Intercept)",terms) %in% names(coef(fit))) &&
+      all(is.finite(coef(fit)))
+  }
+  if(valid_fit(fit)) return(fit)
+
+  message("Nonconverged frequency PPML; solving the same score equations independently.")
+  Z<-scale(X)
+  center<-attr(Z,"scaled:center")
+  spread<-attr(Z,"scaled:scale")
+  stopifnot(all(is.finite(Z)),all(is.finite(spread)),all(spread>0))
+  D<-cbind(1,Z)
+  total<-sum(y)
+
+  # Profile out the intercept and solve the two-dimensional Poisson objective.
+  # Normalization and log-sum-exp affect numerical conditioning, not the model.
+  target<-drop(crossprod(Z,y))/total
+  profile<-function(theta) {
+    a<-offset+drop(Z%*%theta)
+    m<-max(a)
+    w<-exp(a-m)
+    p<-w/sum(w)
+    zbar<-drop(crossprod(Z,p))
+    list(
+      value=m+log(sum(w))-sum(target*theta),
+      gradient=zbar-target,
+      hessian=crossprod(Z,Z*p)-tcrossprod(zbar),
+      intercept=log(total)-m-log(sum(w))
+    )
+  }
+  opt<-stats::nlminb(
+    start=rep(0,ncol(Z)),
+    objective=function(theta) profile(theta)$value,
+    gradient=function(theta) profile(theta)$gradient,
+    hessian=function(theta) profile(theta)$hessian,
+    control=list(iter.max=500,eval.max=1000,rel.tol=1e-13)
+  )
+  ref<-profile(opt$par)
+  slopes<-opt$par/spread
+  start<-setNames(
+    c(ref$intercept-sum(center*slopes),unname(slopes)),
+    c("(Intercept)",terms)
+  )
+
+  # Verify the original PPML score in standardized coordinates. The Newton
+  # correction is a dimensionless measure of distance from the optimum.
+  score_check<-function(b) {
+    b<-b[c("(Intercept)",terms)]
+    mu<-exp(offset+unname(b[1L])+drop(X%*%b[-1L]))
+    if(any(!is.finite(mu))) return(c(score=Inf,newton=Inf))
+    score<-drop(crossprod(D,y-mu))/total
+    H<-crossprod(D,D*mu)/total
+    step<-tryCatch(solve(H,score),error=function(e) rep(Inf,ncol(D)))
+    c(score=max(abs(score)),newton=max(abs(step)))
+  }
+  close_to_optimum<-function(b) {
+    checks<-score_check(b)
+    all(is.finite(checks)) && checks[["score"]]<1e-7 && checks[["newton"]]<1e-5
+  }
+  reference_check<-score_check(start)
+  if(!close_to_optimum(start)) {
+    stop("Independent PPML solution failed score validation: ",iv_term,
+         "; optimizer code=",opt$convergence,
+         "; normalized score=",signif(reference_check[["score"]],5),
+         "; Newton correction=",signif(reference_check[["newton"]],5))
+  }
+
+  validated_fixest<-function(fit) {
+    if(!valid_fit(fit) || !close_to_optimum(coef(fit))) return(FALSE)
+    b<-coef(fit)[c("(Intercept)",terms)]
+    mu<-exp(offset+unname(b[1L])+drop(X%*%b[-1L]))
+    predicted<-tryCatch(as.numeric(predict(fit,type="response")),
+                        error=function(e) numeric())
+    length(predicted)==length(y) && all(is.finite(predicted)) &&
+      all(predicted>=0) && abs(sum(predicted)/total-1)<1e-7 &&
+      sum(abs(predicted-mu))/total<1e-7
+  }
+
+  # The generic quasi-Poisson log-link uses the same PPML score equations,
+  # but bypasses fixest's optimized Poisson deviance calculation.
+  # Keep heteroskedasticity-robust inference and original predictor units.
+  fit<-tryCatch(fixest::feglm(
+    fml,offset=~log(cbg_population),data=data,vcov="hetero",
+    family=stats::quasipoisson(link="log"),start=start,
+    nthreads=1,glm.iter=100,glm.tol=1e-8,lean=FALSE
+  ),error=function(e) {
+    message("Generic PPML retry: ",conditionMessage(e))
+    NULL
+  })
+  if(!validated_fixest(fit)) {
+    message("Retrying the standard Poisson solver at a relative deviance tolerance of 1e-6.")
+    fit<-tryCatch(fixest::fepois(
+      fml,offset=~log(cbg_population),data=data,vcov="hetero",
+      start=start,nthreads=1,glm.iter=100,glm.tol=1e-6,lean=FALSE
+    ),error=function(e) {
+      message("Standard PPML retry: ",conditionMessage(e))
+      NULL
+    })
+  }
+
+  if(!validated_fixest(fit)) {
+    # Robustness frequency models are used only for coefficients/predictions;
+    # they are not passed to fixest-specific regression table methods.
+    if(iv_term!="monetary_iv") {
+      stop("Frequency PPML could not be represented by a validated fixest fit: ",iv_term)
+    }
+    message("Using base R log-link PPML for this robustness frequency model.")
+    fit<-stats::glm(
+      update(fml,.~.+offset(log(cbg_population))),data=data,
+      family=stats::quasipoisson(link="log"),start=start,
+      control=stats::glm.control(epsilon=1e-10,maxit=100)
+    )
+    stopifnot(isTRUE(fit$converged),nobs(fit)==nrow(data),
+              close_to_optimum(coef(fit)))
+
+    # HC1 sandwich covariance in the original coefficient units.
+    mu<-as.numeric(fitted(fit))
+    bread<-solve(crossprod(D,D*mu))
+    meat<-crossprod(D*(y-mu))
+    transform<-rbind(c(1,-center/spread),cbind(0,diag(1/spread)))
+    V<-transform%*%bread%*%meat%*%bread%*%t(transform)*
+      nrow(D)/(nrow(D)-ncol(D))
+    dimnames(V)<-list(names(start),names(start))
+    attr(fit,"vcov_hetero")<-V
+  }
+
+  checks<-score_check(coef(fit))
+  predicted<-as.numeric(predict(fit,type="response"))
+  stopifnot(length(predicted)==length(y),all(is.finite(predicted)),
+            all(predicted>=0),abs(sum(predicted)/total-1)<1e-7)
+  attr(fit,"ppml_score_check")<-checks
+  message("Validated frequency PPML: normalized score=",signif(checks[["score"]],4),
+          "; Newton correction=",signif(checks[["newton"]],4))
+  fit
+}
+
+m_freq_joint<-fit_frequency("monetary_iv_joint")
+cbg_annual<-cbg_annual |>
   mutate(
-    log_income = log(med_hh_income),
-    state_fips = substr(CENSUS_BLOCK_GROUP_ID, 1, 2)
+    predicted_visits_joint=as.numeric(predict(m_freq_joint,type="response")),
+    observed_visitor_days_per_resident=calibrated_visitor_days/cbg_population,
+    predicted_rate_joint=predicted_visits_joint/cbg_population
   )
-if (!all(is.finite(cbg_annual$calibrated_visitor_days)) ||
-    !all(is.finite(cbg_annual$log_income)) ||
-    !all(cbg_annual$cbg_population > 0)) {
-  stop("CBG visitor-days, income, or Census population are invalid.")
-}
-fit_frequency <- function(iv_term, state_fe = FALSE, data = cbg_annual) {
-  formula <- stats::as.formula(paste0(
-    "calibrated_visitor_days ~ ", iv_term, " + log_income",
-    if (state_fe) " | state_fips" else ""
-  ))
-  fixest::fepois(
-    formula,
-    offset = ~ log(cbg_population),
-    data = data,
-    vcov = "hetero",
-    nthreads = n_threads,
-    glm.iter = 100,
-    lean = FALSE
-  )
-}
-m_freq_presence <- fit_frequency("monetary_iv_presence")
-m_freq_extent <- fit_frequency("monetary_iv_extent")
-state_models <- NULL
-
-cbg_annual <- cbg_annual %>%
-  mutate(
-    predicted_visits_presence = as.numeric(predict(m_freq_presence, type = "response")),
-    predicted_visits_extent = as.numeric(predict(m_freq_extent, type = "response")),
-    observed_visitor_days_per_resident = calibrated_visitor_days / cbg_population,
-    predicted_rate_presence = predicted_visits_presence / cbg_population,
-    predicted_rate_extent = predicted_visits_extent / cbg_population
-  )
-if (any(c(stats::coef(m_freq_presence)[["monetary_iv_presence"]],
-          stats::coef(m_freq_extent)[["monetary_iv_extent"]]) <= 0)) {
-  warning("A frequency model has a nonpositive accessibility response; review welfare interpretation.")
+if(coef(m_freq_joint)[["monetary_iv_joint"]]<=0) {
+  warning("Nonpositive accessibility response; review welfare interpretation.")
 }
 
-# Optional site-by-site marginal annual welfare -------------------------
-# Restoration converts existing non-canopy park land to mature mangrove canopy.
-# Park area, beach area, impervious cover, and other attributes stay fixed.
-site_marginals<-if (calculate_site_marginals) local({
-  gamma<-unname(stats::coef(m_freq_extent)[["monetary_iv_extent"]])
-  cost_coef<--unname(be[["travel_cost_dollars"]])
+# One-hectare restoration welfare -----------------------------------------
+# Convert one hectare of existing non-canopy land to mature mangrove canopy.
+# Feasibility is a spatial screen, not an assessment of ecological suitability.
+site_marginals<-local({
+  b<-coef(m_site_joint)
+  gamma<-unname(coef(m_freq_joint)[["monetary_iv_joint"]])
+  cost_coef<--unname(b[["travel_cost_dollars"]])
+  sites<-site_attributes |>
+    mutate(
+      restoration_capacity_ha=pmax(0,pmin(
+        park_ha*(100-tree_canopy_pct)/100,park_ha-mangrove_ha)),
+      one_ha_feasible=restoration_capacity_ha>=1 & marine_waterfront==1L,
+      intervention=if_else(mangrove_presence==0L,"Establishment","Expansion"),
+      delta_m=mangrove_change(b,mangrove_ha,park_ha),
+      delta_c=unname(b[["tree_canopy_pct"]])*100/park_ha
+    ) |>
+    filter(one_ha_feasible)
 
-  cbg_site_model |>
+  d<-cbg_site_model |>
+    semi_join(sites,by="FEATUREID") |>
+    dplyr::select(CENSUS_BLOCK_GROUP_ID,FEATUREID,V_joint,calibrated_visitor_days) |>
     inner_join(
       cbg_annual |>
-        dplyr::select(
-          CENSUS_BLOCK_GROUP_ID,
-          calibrated_visitor_days,
-          predicted_visits_extent
-        ),
-      by="CENSUS_BLOCK_GROUP_ID",
-      suffix=c("","_annual")
+        dplyr::select(CENSUS_BLOCK_GROUP_ID,IV_joint,predicted_visits_joint,
+                      calibrated_annual_visits=calibrated_visitor_days),
+      by="CENSUS_BLOCK_GROUP_ID"
     ) |>
+    inner_join(sites |> dplyr::select(FEATUREID,delta_m,delta_c),by="FEATUREID") |>
     mutate(
-      destination_probability=exp(
-        V_extent-iv_data$IV_extent[
-          match(CENSUS_BLOCK_GROUP_ID,iv_data$CENSUS_BLOCK_GROUP_ID)
-        ]
-      ),
-      restoration_capacity_ha=pmax(
-        0,
-        pmin(
-          park_ha*(100-tree_canopy_pct)/100,
-          park_ha-mangrove_ha
-        )
-      ),
-      one_ha_feasible=restoration_capacity_ha>=1 & marine_waterfront==1L,
-      joint_utility_per_ha=
-        unname(be[["log_mangrove_ha"]])/(1+mangrove_ha)+
-        unname(be[["tree_canopy_pct"]])*100/park_ha,
-      marginal_dollars_per_trip_ha=
-        destination_probability*joint_utility_per_ha/cost_coef,
-      conditional_dollars_per_ha=
-        calibrated_visitor_days_annual*marginal_dollars_per_trip_ha,
-      linked_dollars_per_ha=
-        predicted_visits_extent*marginal_dollars_per_trip_ha,
-      utility_change_1ha=if_else(
-        one_ha_feasible,
-        unname(be[["log_mangrove_ha"]])*
-          (log1p(mangrove_ha+1)-log_mangrove_ha)+
-          unname(be[["tree_canopy_pct"]])*100/park_ha,
-        NA_real_
-      ),
-      iv_change_dollars_1ha=log1p(
-        destination_probability*expm1(utility_change_1ha)
-      )/cost_coef,
-      conditional_dollars_1ha=
-        calibrated_visitor_days_annual*iv_change_dollars_1ha,
-      predicted_visit_change_1ha=
-        predicted_visits_extent*expm1(gamma*iv_change_dollars_1ha),
-      linked_dollars_1ha=if (abs(gamma)<1e-10) {
-        predicted_visits_extent*iv_change_dollars_1ha
-      } else {
-        predicted_visits_extent*
-          expm1(gamma*iv_change_dollars_1ha)/gamma
-      }
+      p0=exp(V_joint-IV_joint),
+      iv_m=log1p(p0*expm1(delta_m))/cost_coef,
+      iv_c=log1p(p0*expm1(delta_c))/cost_coef,
+      iv_both=log1p(p0*expm1(delta_m+delta_c))/cost_coef,
+      w_m=linked_welfare(predicted_visits_joint,gamma,iv_m),
+      w_c=linked_welfare(predicted_visits_joint,gamma,iv_c),
+      w_both=linked_welfare(predicted_visits_joint,gamma,iv_both),
+      direct=predicted_visits_joint*p0*(delta_m+delta_c)/cost_coef,
+      substitution=predicted_visits_joint*iv_both-direct,
+      frequency=w_both-predicted_visits_joint*iv_both
     ) |>
     group_by(FEATUREID) |>
     summarise(
-      restoration_capacity_ha=first(restoration_capacity_ha),
-      one_ha_feasible=first(one_ha_feasible),
-      conditional_annual_dollars_per_ha=
-        if (first(restoration_capacity_ha)>0) {
-          sum(conditional_dollars_per_ha)
-        } else NA_real_,
-      linked_annual_dollars_per_ha=
-        if (first(restoration_capacity_ha)>0) {
-          sum(linked_dollars_per_ha)
-        } else NA_real_,
-      conditional_annual_dollars_1ha=
-        if (first(one_ha_feasible)) {
-          sum(conditional_dollars_1ha)
-        } else NA_real_,
-      linked_annual_dollars_1ha=
-        if (first(one_ha_feasible)) {
-          sum(linked_dollars_1ha)
-        } else NA_real_,
-      predicted_annual_visit_change_1ha=
-        if (first(one_ha_feasible)) {
-          sum(predicted_visit_change_1ha)
-        } else NA_real_,
+      calibrated_site_visitor_days=sum(calibrated_visitor_days),
+      conditional_annual_dollars_1ha=sum(calibrated_annual_visits*iv_both),
+      linked_annual_dollars_1ha=sum(w_both),
+      predicted_annual_visit_change_1ha=sum(predicted_visits_joint*expm1(gamma*iv_both)),
+      mangrove_only_welfare_1ha=sum(w_m),
+      mangrove_welfare_1ha=sum((w_m+w_both-w_c)/2),
+      canopy_welfare_1ha=sum((w_c+w_both-w_m)/2),
+      direct_welfare=sum(direct),
+      substitution_welfare=sum(substitution),
+      frequency_adjustment=sum(frequency),
       .groups="drop"
     ) |>
-    left_join(
-      site_attributes |>
-        dplyr::select(
-          FEATUREID,site_name,mangrove_presence,
-          mangrove_ha,park_ha,tree_canopy_pct
-        ),
-      by="FEATUREID"
-    ) |>
-    filter(one_ha_feasible) |>
+    inner_join(sites |> dplyr::select(FEATUREID,site_name,mangrove_presence,
+      mangrove_ha,park_ha,tree_canopy_pct,restoration_capacity_ha,
+      one_ha_feasible,intervention),by="FEATUREID") |>
     arrange(desc(linked_annual_dollars_1ha))
-}) else NULL
 
-rum_results <- local({
-  # Comparable coefficient and interpretation tables -----------------------------------
-  extract_coefficients <- function(fit, model, stage) {
-    ct <- fixest::coeftable(fit)
-    tibble(
-      stage = stage, model = model, term = rownames(ct),
-      estimate = as.numeric(ct[, 1]), se = as.numeric(ct[, 2]),
-      p_value = as.numeric(ct[, 4])
-    )
-  }
-  coefficients <- bind_rows(
-    extract_coefficients(m_site_presence, "Presence", "Site choice"),
-    extract_coefficients(m_site_extent, "Extent", "Site choice"),
-    extract_coefficients(m_freq_presence, "Presence", "Annual frequency"),
-    extract_coefficients(m_freq_extent, "Extent", "Annual frequency")
+  stopifnot(
+    nrow(d)>0L,all(is.finite(d$linked_annual_dollars_1ha)),
+    isTRUE(all.equal(d$mangrove_welfare_1ha+d$canopy_welfare_1ha,
+                     d$linked_annual_dollars_1ha,tolerance=1e-7)),
+    isTRUE(all.equal(d$direct_welfare+d$substitution_welfare+d$frequency_adjustment,
+                     d$linked_annual_dollars_1ha,tolerance=1e-7))
   )
-  if (!is.null(state_models)) {
-    coefficients <- bind_rows(
-      coefficients,
-      extract_coefficients(state_models$presence, "Presence + state FE", "Annual frequency"),
-      extract_coefficients(state_models$extent, "Extent + state FE", "Annual frequency")
-    )
-  }
+  d
+})
 
-  # Attribute changes expressed in their original units.
-  choice_effects <- bind_rows(lapply(
-    list(Presence = m_site_presence, Extent = m_site_extent),
-    function(fit) {
-      b <- stats::coef(fit)
-      ct <- fixest::coeftable(fit)
-      model <- if ("mangrove_presence" %in% names(b)) "Presence" else "Extent"
-      increments <- c(
-        "Travel cost: +$10" = 10,
-        "Beach: 0 to 1 ha" = log(2),
-        "Tree canopy: +1 percentage point" = 1,
-        "Impervious: +1 percentage point" = 1,
-        "Sports facilities: absent to present" = 1,
-        "Marine waterfront: absent to present" = 1
-      )
-      term_map <- c(
-        "Travel cost: +$10" = "travel_cost_dollars",
-        "Beach: 0 to 1 ha" = "log_beach_ha",
-        "Tree canopy: +1 percentage point" = "tree_canopy_pct",
-        "Impervious: +1 percentage point" = "impervious_pct",
-        "Sports facilities: absent to present" = "sports_facilities",
-        "Marine waterfront: absent to present" = "marine_waterfront"
-      )
-      increments <- c(increments, "Park area: doubled" = log(2))
-      term_map <- c(term_map, "Park area: doubled" = "log_park_area")
-      mangrove_label <- if (model == "Presence")
-        "Mangroves: absent to present" else "Mangroves: 0 to 1 ha"
-      increments <- c(increments, stats::setNames(
-        if (model == "Presence") 1 else log(2), mangrove_label
-      ))
-      term_map <- c(term_map, stats::setNames(
-        if (model == "Presence") "mangrove_presence" else "log_mangrove_ha",
-        mangrove_label
-      ))
-      tibble(
-        model = model,
-        comparison = names(increments),
-        coefficient = unname(term_map),
-        increment = unname(increments)
-      ) %>%
-        mutate(
-          log_odds_change = unname(b[coefficient]) * increment,
-          log_odds_se = unname(ct[coefficient, "Std. Error"]) * abs(increment),
-          odds_ratio = exp(log_odds_change),
-          odds_ratio_low = exp(log_odds_change - 1.96 * log_odds_se),
-          odds_ratio_high = exp(log_odds_change + 1.96 * log_odds_se),
-          percent_change_odds = 100 * (odds_ratio - 1)
-        ) %>%
-        dplyr::select(model, comparison, odds_ratio, odds_ratio_low,
-                      odds_ratio_high, percent_change_odds)
-    }
-  ))
+# Predicted visitation across observed mangrove cover and an area gradient
+# Change one focal destination at a time, holding other parks and origin demand fixed.
+rum_visitation<-local({
+  sites<-site_attributes
+  observed_ids<-sites$FEATUREID[sites$mangrove_ha>0]
+  max_area<-as.numeric(quantile(sites$mangrove_ha[sites$mangrove_ha>0],.90))
+  reference_ids<-sites$FEATUREID[sites$park_ha>=max_area &
+    sites$FEATUREID %in% unique(dfst_model$FEATUREID)]
+  stopifnot(is.finite(max_area),max_area>0,length(observed_ids)>0,
+            length(reference_ids)>0)
 
-  mangrove_money <- bind_rows(lapply(
-    list(Presence = m_site_presence, Extent = m_site_extent),
-    function(fit) {
-      b <- stats::coef(fit)
-      model <- if ("mangrove_presence" %in% names(b)) "Presence" else "Extent"
-      attr <- if (model == "Presence") "mangrove_presence" else "log_mangrove_ha"
-      step <- if (model == "Presence") 1 else log(2)
-      vcv <- stats::vcov(fit)
-      bm <- unname(b[[attr]])
-      bc <- unname(b[["travel_cost_dollars"]])
-      grad_m <- -step / bc
-      grad_c <- step * bm / bc^2
-      variance <- grad_m^2 * vcv[attr, attr] +
-        grad_c^2 * vcv["travel_cost_dollars", "travel_cost_dollars"] +
-        2 * grad_m * grad_c * vcv[attr, "travel_cost_dollars"]
-      est <- -step * bm / bc
-      se <- sqrt(max(variance, 0))
-      tibble(
-        model = model,
-        mangrove_change = if (model == "Presence")
-          "Absent to present" else "0 to 1 hectare",
-        money_equivalent_dollars = est,
-        ci_low = est - 1.96 * se,
-        ci_high = est + 1.96 * se
-      )
-    }
-  ))
+  b<-coef(m_site_joint)[mangrove_joint]
+  S<-vcov(m_site_joint)[mangrove_joint,mangrove_joint,drop=FALSE]
+  d<-cbg_site_model |>
+    filter(FEATUREID %in% union(observed_ids,reference_ids)) |>
+    dplyr::select(CENSUS_BLOCK_GROUP_ID,FEATUREID,V_joint,mangrove_ha)
+  i<-match(d$CENSUS_BLOCK_GROUP_ID,cbg_annual$CENSUS_BLOCK_GROUP_ID)
+  stopifnot(!anyNA(i),all(union(observed_ids,reference_ids) %in% d$FEATUREID))
+  N<-cbg_annual$predicted_visits_joint[i]
+  p<-exp(d$V_joint-cbg_annual$IV_joint[i])
+  stopifnot(all(is.finite(p)),all(p>=0 & p<=1+1e-10),
+            all(is.finite(N)),all(N>=0))
+  delta<-b[["mangrove_presence"]]*as.numeric(d$mangrove_ha>0)+
+    b[["log_mangrove_ha"]]*log1p(d$mangrove_ha)
+  log_odds_zero<-qlogis(pmin(1,p))-delta
+  stopifnot(isTRUE(all.equal(plogis(log_odds_zero+delta),pmin(1,p),tolerance=1e-10)))
 
-  coverage <- cbg_annual %>%
-    summarise(
-      origin_cbgs = n(),
-      mainland_sites = nrow(site_attributes),
-      represented_population = sum(cbg_population),
-      observed_device_visitor_days = sum(device_visitor_days),
-      calibrated_visitor_days = sum(calibrated_visitor_days),
-      predicted_visitor_days_presence = sum(predicted_visits_presence),
-      predicted_visitor_days_extent = sum(predicted_visits_extent),
-      annual_visitor_days_per_resident =
-        sum(calibrated_visitor_days) / sum(cbg_population),
-      .groups = "drop"
-    )
+  # A: each mangrove-containing park at its observed area versus zero mangroves.
+  # The interval varies the mangrove coefficients, conditional on zero-cover
+  # baseline choice probabilities and predicted origin totals.
+  observed<-local({
+    j<-which(d$FEATUREID %in% observed_ids)
+    p0<-plogis(log_odds_zero[j])
+    p1<-plogis(log_odds_zero[j]+delta[j])
+    baseline<-sum(N[j]*p0)
+    counterfactual<-sum(N[j]*p1)
+    stopifnot(is.finite(baseline),baseline>0,is.finite(counterfactual),counterfactual>0)
+    log_ratio<-log(counterfactual/baseline)
+    w<-N[j]*p1*(1-p1)/counterfactual
+    L<-c(mangrove_presence=sum(w),log_mangrove_ha=sum(w*log1p(d$mangrove_ha[j])))
+    se<-sqrt(max(0,drop(t(L)%*%S%*%L)))
+    tibble(model="rum",n_units=length(observed_ids),
+      percent_change=100*expm1(log_ratio),
+      ci_low=100*expm1(log_ratio-1.96*se),ci_high=100*expm1(log_ratio+1.96*se),
+      baseline_predicted_visits=baseline,counterfactual_predicted_visits=counterfactual)
+  })
 
-  frequency_effects <- tibble(
-    model = c("Presence", "Extent"),
-    coefficient_per_dollar = c(
-      unname(stats::coef(m_freq_presence)[["monetary_iv_presence"]]),
-      unname(stats::coef(m_freq_extent)[["monetary_iv_extent"]])
-    )
-  ) %>%
-    mutate(percent_change_visits_per_dollar =
-             100 * (exp(coefficient_per_dollar) - 1))
-
-  model_fit <- purrr::imap_dfr(
-    list(
-      "Site: presence" = m_site_presence,
-      "Site: extent" = m_site_extent,
-      "Frequency: presence" = m_freq_presence,
-      "Frequency: extent" = m_freq_extent
-    ),
-    ~ tibble(
-      model = .y,
-      observations = as.numeric(stats::nobs(.x)),
-      aic = as.numeric(stats::AIC(.x))
-    )
-  )
-
-  # Compact synthesis figures --------------------------------------------
-  figures <- list(
-    site_choice_odds = ggplot(choice_effects, aes(x = comparison, y = odds_ratio)) +
-      geom_hline(yintercept = 1, linetype = "dashed") +
-      geom_pointrange(aes(ymin = odds_ratio_low, ymax = odds_ratio_high)) +
-      coord_flip() +
-      facet_wrap(~ model) +
-      labs(title = "Destination-choice effects",
-           subtitle = "Odds ratios for specified attribute changes; 95% clustered intervals",
-           x = NULL, y = "Choice odds ratio") +
-      theme_minimal(),
-    frequency_fit = cbg_annual %>%
-      mutate(accessibility_decile = ntile(monetary_iv_extent, 10)) %>%
-      group_by(accessibility_decile) %>%
-      summarise(
-        observed = sum(calibrated_visitor_days) / sum(cbg_population),
-        predicted = sum(predicted_visits_extent) / sum(cbg_population),
-        .groups = "drop"
-      ) %>%
-      pivot_longer(c(observed, predicted), names_to = "series", values_to = "rate") %>%
-      ggplot(aes(x = accessibility_decile, y = rate, linetype = series)) +
-      geom_line() + geom_point() +
-      scale_x_continuous(breaks = 1:10) +
-      labs(title = "Annual visitation and recreation accessibility",
-           subtitle = "Population-weighted visitor-day rates by monetary-accessibility decile",
-           x = "Accessibility decile (extent model)",
-           y = "Annual visitor-days per resident", linetype = "Series") +
-      theme_minimal()
-  )
-  if (!is.null(site_marginals)) {
-    figures$site_marginals <- site_marginals %>%
-      slice_max(order_by = abs(linked_annual_dollars_per_ha),
-                n = 15, with_ties = FALSE) %>%
-      ggplot(aes(x = reorder(site_name, linked_annual_dollars_per_ha),
-                 y = linked_annual_dollars_per_ha)) +
-      geom_col() + coord_flip() +
-      labs(title = "Largest site-level marginal mangrove values",
-           subtitle = "Joint mangrove and canopy effect; local derivative at baseline trips",
-           x = NULL, y = "Annual marginal welfare ($/additional ha)") +
-      theme_minimal()
-  }
-
-  list(
-    models = list(
-      site_presence = m_site_presence, site_extent = m_site_extent,
-      frequency_presence = m_freq_presence, frequency_extent = m_freq_extent,
-      frequency_state = state_models
-    ),
-    tables = list(
-      inventory = site_checks, choice_set_coverage = choice_set_coverage,
-      population_coverage = coverage, model_fit = model_fit,
-      coefficients = coefficients, site_choice_effects = choice_effects,
-      mangrove_money = mangrove_money, frequency_effects = frequency_effects,
-      site_marginals = site_marginals
-    ),
-    figures = figures,
-    data = list(cbg_annual = cbg_annual, site_attributes = site_attributes)
-  )
+  # B: reset a fixed set of visited parks large enough for the entire gradient.
+  # All other park attributes are held fixed; this is not a restoration scenario.
+  j<-which(d$FEATUREID %in% reference_ids)
+  log_odds_zero<-log_odds_zero[j]
+  N<-N[j]
+  rm(d,i,p,delta,j)
+  baseline<-sum(N*plogis(log_odds_zero))
+  stopifnot(is.finite(baseline),baseline>0)
+  change<-function(x) 100*(sum(N*plogis(log_odds_zero+x))/baseline-1)
+  area<-c(0,seq(max_area/10000,max_area,length.out=80))
+  curves<-purrr::map_dfr(area,function(a) {
+    L<-c(mangrove_presence=as.numeric(a>0),log_mangrove_ha=log1p(a))
+    eta<-sum(L*b)
+    se<-sqrt(max(0,drop(t(L)%*%S%*%L)))
+    tibble(model="rum",mangrove_ha=a,percent_change=change(eta),
+      ci_low=change(eta-1.96*se),ci_high=change(eta+1.96*se))
+  })
+  stopifnot(all(is.finite(curves$percent_change)),
+    all(curves$ci_low<=curves$percent_change+1e-10),
+    all(curves$percent_change<=curves$ci_high+1e-10),
+    abs(curves$percent_change[1])<1e-10)
+  list(observed=observed,curves=curves,observed_ids=observed_ids,
+       n_reference=length(reference_ids),max_area=max_area)
 })
 
 # Geographic sensitivity: Florida-origin visitors ----------------------
-florida <- local({
-  model <- cbg_site_model %>%
-    filter(substr(CENSUS_BLOCK_GROUP_ID, 1, 2) == "12")
-  if (nrow(model) == 0L) stop("No Florida-origin observations.")
-
-  site_presence <- fit_site_choice("mangrove_presence", site_controls, data = model)
-  site_extent <- fit_site_choice("log_mangrove_ha", site_controls, data = model)
-  bp_fl <- stats::coef(site_presence)
-  be_fl <- stats::coef(site_extent)
-
-  # Utilities use the Florida-estimated destination-choice coefficients.
-  model <- model %>%
-    mutate(
-      V_presence = unname(bp_fl[["travel_cost_dollars"]]) * travel_cost_dollars +
-        unname(bp_fl[["mangrove_presence"]]) * mangrove_presence,
-      V_extent = unname(be_fl[["travel_cost_dollars"]]) * travel_cost_dollars +
-        unname(be_fl[["log_mangrove_ha"]]) * log_mangrove_ha
-    )
-  for (term in site_controls) {
-    model[["V_presence"]] <- model[["V_presence"]] +
-      unname(bp_fl[[term]]) * model[[term]]
-    model[["V_extent"]] <- model[["V_extent"]] +
-      unname(be_fl[[term]]) * model[[term]]
-  }
-
-  iv_fl <- model %>%
-    group_by(CENSUS_BLOCK_GROUP_ID) %>%
-    summarise(
-      max_presence = max(V_presence),
-      IV_presence = max_presence + log(sum(exp(V_presence - max_presence))),
-      max_extent = max(V_extent),
-      IV_extent = max_extent + log(sum(exp(V_extent - max_extent))),
-      .groups = "drop"
-    ) %>%
-    mutate(
-      monetary_iv_presence = IV_presence / -unname(bp_fl[["travel_cost_dollars"]]),
-      monetary_iv_extent = IV_extent / -unname(be_fl[["travel_cost_dollars"]])
-    ) %>%
-    dplyr::select(CENSUS_BLOCK_GROUP_ID, monetary_iv_presence, monetary_iv_extent)
-
-  annual_fl <- model %>%
-    group_by(CENSUS_BLOCK_GROUP_ID) %>%
-    summarise(
-      device_visitor_days = sum(device_visitor_days),
-      calibrated_visitor_days = sum(calibrated_visitor_days),
-      med_hh_income = first(med_hh_income),
-      .groups = "drop"
-    ) %>%
-    inner_join(cbg_population, by = "CENSUS_BLOCK_GROUP_ID") %>%
-    inner_join(iv_fl, by = "CENSUS_BLOCK_GROUP_ID") %>%
-    mutate(log_income = log(med_hh_income))
-
+florida<-local({
+  model<-cbg_site_model |>
+    filter(substr(CENSUS_BLOCK_GROUP_ID,1,2)=="12")
+  if(nrow(model)==0L) stop("No Florida-origin observations.")
+  site_joint<-fit_site_choice(mangrove_joint,site_controls,data=model)
+  model$V_joint<-systematic_utility(site_joint,model)
+  annual<-make_annual(model,site_joint)
+  frequency_joint<-fit_frequency("monetary_iv_joint",data=annual)
   list(
-    models = list(
-      site_presence = site_presence,
-      site_extent = site_extent,
-      frequency_presence = fit_frequency("monetary_iv_presence", data = annual_fl),
-      frequency_extent = fit_frequency("monetary_iv_extent", data = annual_fl)
+    models=list(site_joint=site_joint,frequency_joint=frequency_joint),
+    coverage=tibble(
+      origin_cbgs=nrow(annual),
+      represented_population=sum(annual$cbg_population),
+      device_visitor_days=sum(annual$device_visitor_days),
+      calibrated_visitor_days=sum(annual$calibrated_visitor_days),
+      share_calibrated_visitor_days=sum(annual$calibrated_visitor_days)/
+        sum(cbg_annual$calibrated_visitor_days)
+    )
+  )
+})
+
+# Retained estimates and welfare summaries --------------------------------
+rum_results<-local({
+  coverage<-cbg_annual |>
+    summarise(
+      origin_cbgs=n(),mainland_sites=nrow(site_attributes),
+      represented_population=sum(cbg_population),
+      observed_device_visitor_days=sum(device_visitor_days),
+      calibrated_visitor_days=sum(calibrated_visitor_days),
+      predicted_visitor_days_joint=sum(predicted_visits_joint),
+      annual_visitor_days_per_resident=sum(calibrated_visitor_days)/sum(cbg_population)
+    )
+  fits<-list(
+    "All origins: site choice"=m_site_joint,
+    "All origins: annual frequency"=m_freq_joint,
+    "Florida: site choice"=florida$models$site_joint,
+    "Florida: annual frequency"=florida$models$frequency_joint
+  )
+  coefficients<-purrr::imap_dfr(fits,function(fit,model) {
+    ct<-fixest::coeftable(fit)
+    tibble(model=model,term=rownames(ct),estimate=as.numeric(ct[,1]),
+           se=as.numeric(ct[,2]),p_value=as.numeric(ct[,4]))
+  })
+  model_fit<-purrr::imap_dfr(fits,~tibble(
+    model=.y,observations=nobs(.x),aic=AIC(.x)))
+  frequency_effects<-tibble(
+    model=c("All origins","Florida origins"),
+    coefficient_per_dollar=c(coef(m_freq_joint)[["monetary_iv_joint"]],
+      coef(florida$models$frequency_joint)[["monetary_iv_joint"]])
+  ) |>
+    mutate(percent_change_visits_per_dollar=100*expm1(coefficient_per_dollar))
+  responses<-site_marginals |>
+    filter(calibrated_site_visitor_days>0) |>
+    mutate(net_welfare=direct_welfare+substitution_welfare+frequency_adjustment)
+  restoration_summary<-responses |>
+    group_by(intervention) |>
+    summarise(
+      feasible_visited_parks=n(),
+      median_annual_welfare=median(linked_annual_dollars_1ha),
+      median_welfare_per_visit=median(linked_annual_dollars_1ha/calibrated_site_visitor_days),
+      .groups="drop"
+    )
+  list(
+    models=list(site_joint=m_site_joint,frequency_joint=m_freq_joint,
+                site_progression=m_site_progression,florida=florida$models),
+    tables=list(
+      inventory=site_checks,choice_set_coverage=choice_set_coverage,
+      population_coverage=coverage,florida_coverage=florida$coverage,
+      coefficients=coefficients,model_fit=model_fit,frequency_effects=frequency_effects,
+      site_marginals=site_marginals,site_responses=responses,
+      restoration_summary=restoration_summary,
+      visitation_predictions=rum_visitation,
+      progression_joint_p=purrr::map_dbl(m_site_progression,joint_mangrove_p),
+      florida_joint_p=joint_mangrove_p(florida$models$site_joint)
     ),
-    coverage = tibble(
-      origin_cbgs = nrow(annual_fl),
-      represented_population = sum(annual_fl$cbg_population),
-      device_visitor_days = sum(annual_fl$device_visitor_days),
-      calibrated_visitor_days = sum(annual_fl$calibrated_visitor_days),
-      share_calibrated_visitor_days =
-        sum(annual_fl$calibrated_visitor_days) / sum(cbg_annual$calibrated_visitor_days)
-    )
+    data=list(cbg_annual=cbg_annual,site_attributes=site_attributes)
   )
 })
-rum_results$models$florida <- florida$models
-rum_results$models$site_extent_quadratic <- m_site_extent_quadratic
-rum_results$tables$florida_coverage <- florida$coverage
-rm(florida)
-
-rum_results$tables$coefficients <- bind_rows(
-  rum_results$tables$coefficients,
-  purrr::imap_dfr(
-    rum_results$models$florida,
-    function(fit, model) {
-      ct <- fixest::coeftable(fit)
-      tibble(
-        stage = if (startsWith(model, "site_")) "Site choice" else "Annual frequency",
-        model = paste("Florida", if (endsWith(model, "presence")) "Presence" else "Extent"),
-        term = rownames(ct),
-        estimate = as.numeric(ct[, 1]),
-        se = as.numeric(ct[, 2]),
-        p_value = as.numeric(ct[, 4])
-      )
-    }
-  )
-)
-
-rum_results$tables$site_sensitivity <- purrr::imap_dfr(
-  list(
-    "All origins: presence" = m_site_presence,
-    "Florida: presence" = rum_results$models$florida$site_presence,
-    "All origins: extent" = m_site_extent,
-    "Florida: extent" = rum_results$models$florida$site_extent,
-    "All origins: extent, quadratic park size" = m_site_extent_quadratic
-  ),
-  function(fit, specification) {
-    b <- stats::coef(fit)
-    term <- if ("mangrove_presence" %in% names(b))
-      "mangrove_presence" else "log_mangrove_ha"
-    increment <- if (term == "mangrove_presence") 1 else log(2)
-    ct <- fixest::coeftable(fit)
-    tibble(
-      specification = specification,
-      observations = as.numeric(stats::nobs(fit)),
-      mangrove_coefficient = unname(b[[term]]),
-      se = unname(ct[term, "Std. Error"]),
-      p_value = unname(ct[term, 4]),
-      odds_ratio = exp(unname(b[[term]]) * increment),
-      monetary_equivalent = unname(b[[term]]) * increment /
-        -unname(b[["travel_cost_dollars"]])
-    )
-  }
-)
-
-# Mangrove coefficient sensitivity --------------------------------------
-rum_results$tables$mangrove_progression <- purrr::imap_dfr(
-  m_site_progression,
-  function(models, measure) {
-
-    purrr::imap_dfr(
-      models,
-      function(fit, specification) {
-
-        term <- if (measure == "Presence") {
-          "mangrove_presence"
-        } else {
-          "log_mangrove_ha"
-        }
-
-        increment <- if (measure == "Presence") 1 else log(2)
-
-        ct <- fixest::coeftable(fit)
-
-        tibble(
-          measure = measure,
-          specification = specification,
-          coefficient = unname(ct[term, 1]),
-          std_error = unname(ct[term, 2]),
-          p_value = unname(ct[term, 4]),
-          odds_ratio = exp(coefficient * increment),
-          ci_low = exp((coefficient - 1.96 * std_error) * increment),
-          ci_high = exp((coefficient + 1.96 * std_error) * increment),
-          monetary_equivalent = coefficient * increment /
-            -unname(stats::coef(fit)[["travel_cost_dollars"]])
-        )
-      }
-    )
-  }
-)
-
-rum_results$models$site_progression<-m_site_progression
-
-rum_results$tables$site_marginals<-local({ # Mangrove and canopy welfare decomposition
-  bm<-unname(coef(rum_results$models$site_extent)[["log_mangrove_ha"]])
-  bc<-unname(coef(rum_results$models$site_extent)[["tree_canopy_pct"]])
-  bt<-unname(coef(rum_results$models$site_extent)[["travel_cost_dollars"]])
-  gamma<-unname(coef(rum_results$models$frequency_extent)[["monetary_iv_extent"]])
-
-  d<-cbg_site_model |>
-    semi_join(
-      rum_results$tables$site_marginals |>
-        slice_max(order_by=abs(linked_annual_dollars_1ha),n=15,with_ties=FALSE) |>
-        dplyr::select(FEATUREID),
-      by="FEATUREID"
-    ) |>
-    inner_join(
-      cbg_annual |>
-        dplyr::select(CENSUS_BLOCK_GROUP_ID,IV_extent,predicted_visits_extent),
-      by="CENSUS_BLOCK_GROUP_ID"
-    ) |>
-    mutate(
-      p=exp(V_extent-IV_extent),
-      delta_m=bm*(log1p(mangrove_ha+1)-log1p(mangrove_ha)),
-      delta_c=bc*100/park_ha,
-      iv_m=log1p(p*expm1(delta_m))/-bt,
-      iv_c=log1p(p*expm1(delta_c))/-bt,
-      iv_both=log1p(p*expm1(delta_m+delta_c))/-bt,
-      w_m=predicted_visits_extent*expm1(gamma*iv_m)/gamma,
-      w_c=predicted_visits_extent*expm1(gamma*iv_c)/gamma,
-      w_both=predicted_visits_extent*expm1(gamma*iv_both)/gamma
-    ) |>
-    group_by(FEATUREID) |>
-    summarise(
-      mangrove_welfare_1ha=sum((w_m+w_both-w_c)/2),
-      canopy_welfare_1ha=sum((w_c+w_both-w_m)/2),
-      calibrated_site_visitor_days=sum(calibrated_visitor_days),
-      .groups="drop"
-    )
-
-  rum_results$tables$site_marginals |>
-    left_join(d,by="FEATUREID")
-})
-
-
-rum_results$tables$site_responses<-local({ # Welfare response decomposition
-  bm<-unname(coef(rum_results$models$site_extent)[["log_mangrove_ha"]])
-  bc<-unname(coef(rum_results$models$site_extent)[["tree_canopy_pct"]])
-  bt<-unname(coef(rum_results$models$site_extent)[["travel_cost_dollars"]])
-  gamma<-unname(coef(rum_results$models$frequency_extent)[["monetary_iv_extent"]])
-
-  cbg_site_model |>
-    semi_join(
-      rum_results$tables$site_marginals |>
-        filter(
-          !is.na(mangrove_welfare_1ha),
-          calibrated_site_visitor_days>0
-        ) |>
-        dplyr::select(FEATUREID),
-      by="FEATUREID"
-    ) |>
-    inner_join(
-      cbg_annual |>
-        dplyr::select(
-          CENSUS_BLOCK_GROUP_ID,
-          IV_extent,
-          predicted_visits_extent
-        ),
-      by="CENSUS_BLOCK_GROUP_ID"
-    ) |>
-    mutate(
-      p0=exp(V_extent-IV_extent),
-      delta_v=bm*(log1p(mangrove_ha+1)-log1p(mangrove_ha))+
-        bc*100/park_ha,
-      delta_iv=log1p(p0*expm1(delta_v))/(-bt),
-      direct_welfare=predicted_visits_extent*p0*delta_v/(-bt),
-      substitution_welfare=predicted_visits_extent*
-        (delta_iv-p0*delta_v/(-bt)),
-      frequency_adjustment=predicted_visits_extent*
-        (expm1(gamma*delta_iv)/gamma-delta_iv)
-    ) |>
-    group_by(FEATUREID) |>
-    summarise(
-      direct_welfare=sum(direct_welfare),
-      substitution_welfare=sum(substitution_welfare),
-      frequency_adjustment=sum(frequency_adjustment),
-      .groups="drop"
-    ) |>
-    left_join(
-      rum_results$tables$site_marginals |>
-        dplyr::select(
-          FEATUREID,
-          site_name,
-          linked_annual_dollars_1ha,
-          calibrated_site_visitor_days
-        ),
-      by="FEATUREID"
-    ) |>
-    mutate(
-      net_welfare=direct_welfare+
-        substitution_welfare+frequency_adjustment
-    )
-})
-
+rm(florida,rum_visitation)
 
 # Robustness checks -------------------------------------------------------
 rum_results$robustness<-local({
 
-  stopifnot(!anyDuplicated(Oleta$month))
+  stopifnot(
+    !anyDuplicated(Oleta$month),
+    !is.null(site_marginals),
+    all(site_marginals$one_ha_feasible),
+    all(site_attributes$mangrove_presence==
+          as.integer(site_attributes$mangrove_ha>0))
+  )
 
   # Alternative visitation calibration
   oleta_counts<-dfst_model |>
@@ -1139,7 +927,7 @@ rum_results$robustness<-local({
     mutate(
       airport_visits=replace_na(airport_visits,0),
       oleta_visits=replace_na(oleta_visits,0),
-      eligible=FEATUREID %in% site_marginals$FEATUREID &
+      feasible=FEATUREID %in% site_marginals$FEATUREID &
         airport_visits>0 & oleta_visits>0
     )
 
@@ -1154,10 +942,10 @@ rum_results$robustness<-local({
     !anyNA(origin_index),
     !anyNA(site_index),
     n_distinct(origin_index)==nrow(cbg_annual),
-    any(sites$eligible)
+    any(sites$feasible)
   )
 
-  welfare_rows<-which(sites$eligible[site_index])
+  welfare_rows<-which(sites$feasible[site_index])
   welfare_sites<-site_index[welfare_rows]
   welfare_origins<-origin_index[welfare_rows]
 
@@ -1167,6 +955,18 @@ rum_results$robustness<-local({
       group=origin_index,
       reorder=TRUE
     )
+  )
+
+  stopifnot(
+    isTRUE(all.equal(
+      sum(d$calibrated_visitor_days),
+      sum(cbg_annual$calibrated_visitor_days),
+      tolerance=1e-8
+    )),
+    isTRUE(all.equal(
+      sum(annual_oleta),sum(sites$oleta_visits),
+      tolerance=1e-8
+    ))
   )
 
   # Mangrove functional forms
@@ -1180,27 +980,14 @@ rum_results$robustness<-local({
     "Proportional coverage"="mangrove_share"
   )
 
-  mangrove_basis<-function(area,park_area,terms) {
-
-    cbind(
-      mangrove_presence=as.numeric(area>0),
-      log_mangrove_ha=log1p(area),
-      mangrove_ha=area,
-      mangrove_share=area/park_area
-    )[,terms,drop=FALSE]
-
-  }
-
   specifications<-tribble(
     ~calibration,       ~form,
-    "Baseline",         "Presence",
-    "Airport-weighted", "Presence",
-    "Oleta-weighted",   "Presence",
-    "Baseline",         "Log extent",
-    "Airport-weighted", "Log extent",
-    "Oleta-weighted",   "Log extent",
-    "Baseline",         "Linear extent",
     "Baseline",         "Presence + extent",
+    "Airport-weighted", "Presence + extent",
+    "Oleta-weighted",   "Presence + extent",
+    "Baseline",         "Presence",
+    "Baseline",         "Log extent",
+    "Baseline",         "Linear extent",
     "Baseline",         "Proportional coverage"
   )
 
@@ -1219,11 +1006,11 @@ rum_results$robustness<-local({
     rhs<-c("travel_cost_dollars",terms,site_controls)
 
     existing<-calibration=="Baseline" &&
-      form %in% c("Presence","Log extent")
+      form=="Presence + extent"
 
     fit<-if(existing) {
 
-      if(form=="Presence") m_site_presence else m_site_extent
+      m_site_joint
 
     } else {
 
@@ -1243,6 +1030,8 @@ rum_results$robustness<-local({
     b<-coef(fit)
 
     stopifnot(
+      stats::nobs(fit)==nrow(d),
+      isTRUE(fit$convStatus),
       all(rhs %in% names(b)),
       all(is.finite(b)),
       b[["travel_cost_dollars"]]<0
@@ -1251,11 +1040,7 @@ rum_results$robustness<-local({
     cost_coef<--unname(b[["travel_cost_dollars"]])
 
     # Inclusive values
-    V<-numeric(nrow(d))
-
-    for(term in names(b)) {
-      V<-V+unname(b[[term]])*d[[term]]
-    }
+    V<-systematic_utility(fit,d)
 
     IV<-tibble(
       origin=origin_index,
@@ -1283,25 +1068,10 @@ rum_results$robustness<-local({
 
     if(existing) {
 
-      frequency_fit<-if(form=="Presence") {
-        m_freq_presence
-      } else {
-        m_freq_extent
-      }
-
-      gamma<-unname(coef(frequency_fit)[[
-        if(form=="Presence") {
-          "monetary_iv_presence"
-        } else {
-          "monetary_iv_extent"
-        }
-      ]])
-
-      predicted_visits<-if(form=="Presence") {
-        cbg_annual$predicted_visits_presence
-      } else {
-        cbg_annual$predicted_visits_extent
-      }
+      stopifnot(isTRUE(all.equal(IV,cbg_annual$IV_joint,tolerance=1e-8)))
+      frequency_fit<-m_freq_joint
+      gamma<-unname(coef(frequency_fit)[["monetary_iv_joint"]])
+      predicted_visits<-cbg_annual$predicted_visits_joint
 
     } else {
 
@@ -1335,50 +1105,41 @@ rum_results$robustness<-local({
     }
 
     # One-hectare restoration welfare
-    delta_mangrove<-as.numeric(
-      (
-        mangrove_basis(
-          sites$mangrove_ha+1,
-          sites$park_ha,
-          terms
-        )-
-        mangrove_basis(
-          sites$mangrove_ha,
-          sites$park_ha,
-          terms
-        )
-      ) %*% b[terms]
-    )
+    delta_mangrove<-mangrove_change(b,sites$mangrove_ha,sites$park_ha)
 
     delta_canopy<-unname(
       b[["tree_canopy_pct"]]
     )*100/sites$park_ha
 
-    delta_v<-(delta_mangrove+delta_canopy)[welfare_sites]
-
     p0<-exp(
       V[welfare_rows]-IV[welfare_origins]
     )
 
-    delta_iv<-log1p(
-      p0*expm1(delta_v)
-    )/cost_coef
+    scenario_welfare<-function(delta_v) {
 
-    linked_welfare<-if(abs(gamma)<1e-10) {
-      predicted_visits[welfare_origins]*delta_iv
-    } else {
-      predicted_visits[welfare_origins]*
-        expm1(gamma*delta_iv)/gamma
+      delta_iv<-log1p(
+        p0*expm1(delta_v)
+      )/cost_coef
+
+      w<-linked_welfare(predicted_visits[welfare_origins],gamma,delta_iv)
+
+      stopifnot(all(is.finite(w)))
+      w
+
     }
-
-    stopifnot(all(is.finite(linked_welfare)))
 
     welfare<-tibble(
       site=welfare_sites,
-      annual_welfare=linked_welfare
+      mangrove_welfare=scenario_welfare(
+        delta_mangrove[welfare_sites]
+      ),
+      annual_welfare=scenario_welfare(
+        (delta_mangrove+delta_canopy)[welfare_sites]
+      )
     ) |>
       group_by(site) |>
       summarise(
+        mangrove_welfare=sum(mangrove_welfare),
         annual_welfare=sum(annual_welfare),
         .groups="drop"
       ) |>
@@ -1387,21 +1148,23 @@ rum_results$robustness<-local({
         calibrated_site_visitor_days=if(
           calibration=="Oleta-weighted"
         ) sites$oleta_visits[site] else sites$airport_visits[site],
+        mangrove_welfare_per_visit=mangrove_welfare/
+          calibrated_site_visitor_days,
         welfare_per_visit=annual_welfare/
           calibrated_site_visitor_days
       ) |>
       dplyr::select(-site)
 
-    stopifnot(nrow(welfare)==sum(sites$eligible))
+    stopifnot(nrow(welfare)==sum(sites$feasible))
 
     # Verify reproduction of baseline welfare
-    if(existing && form=="Log extent") {
+    if(existing) {
 
       check<-welfare |>
         inner_join(
           site_marginals |>
             dplyr::select(
-              FEATUREID,linked_annual_dollars_1ha
+              FEATUREID,linked_annual_dollars_1ha,mangrove_only_welfare_1ha
             ),
           by="FEATUREID"
         )
@@ -1412,7 +1175,9 @@ rum_results$robustness<-local({
           check$annual_welfare,
           check$linked_annual_dollars_1ha,
           tolerance=1e-7
-        ))
+        )),
+        isTRUE(all.equal(check$mangrove_welfare,check$mangrove_only_welfare_1ha,
+                         tolerance=1e-7))
       )
 
     }
@@ -1429,9 +1194,23 @@ rum_results$robustness<-local({
       p_value=as.numeric(ct[,4])
     )
 
+    mangrove_p<-if(length(terms)==1L) {
+      unname(ct[terms,4])
+    } else if(existing) {
+      rum_results$tables$progression_joint_p[["Full model"]]
+    } else {
+      joint_mangrove_p(fit)
+    }
+
     summary<-tibble(
       calibration=calibration,
       specification=form,
+      annual_visitor_days=sum(annual$calibrated_visitor_days),
+      aic=if(calibration=="Baseline") stats::AIC(fit) else NA_real_,
+      mangrove_p=mangrove_p,
+      median_mangrove_welfare_per_visit=median(
+        welfare$mangrove_welfare_per_visit
+      ),
       median_welfare_per_visit=median(
         welfare$welfare_per_visit
       ),
@@ -1468,6 +1247,22 @@ rum_results$robustness<-local({
     specifications$form,
     sep=": "
   )
+
+  # Relative model fit and joint significance
+  welfare_summary<-purrr::map_dfr(results,"summary")
+
+  stopifnot(
+    nrow(welfare_summary)==7L,
+    sum(welfare_summary$calibration=="Baseline")==5L,
+    all(is.finite(welfare_summary$aic[
+      welfare_summary$calibration=="Baseline"
+    ]))
+  )
+
+  welfare_summary<-welfare_summary |>
+    mutate(delta_aic=aic-min(aic,na.rm=TRUE))
+
+  joint_p<-rum_results$tables$progression_joint_p[["Full model"]]
 
   # Monetary equivalents across functional forms
   reference_park_ha<-median(
@@ -1557,9 +1352,10 @@ rum_results$robustness<-local({
       function(x) x[c("site_model","frequency_model")]
     ),
     coefficients=purrr::map_dfr(results,"coefficients"),
-    welfare=purrr::map_dfr(results,"summary"),
+    welfare=welfare_summary,
     curves=curves,
-    n_parks=sum(sites$eligible),
+    joint_p=joint_p,
+    n_parks=sum(sites$feasible),
     reference_park_ha=reference_park_ha
   )
 
@@ -1567,80 +1363,48 @@ rum_results$robustness<-local({
 
 
 # Consolidated output -----------------------------------------------------
-# Model summaries and synthesis figures.
 cat("\n================ MIAMI MANGROVE RECREATION RUM ================\n")
-cat("Year:", analysis_year,
-    "| Origins:", if (is.null(fit_origin_sample)) "all" else fit_origin_sample,
+cat("Year:",analysis_year,"| Origins:",if(is.null(fit_origin_sample)) "all" else fit_origin_sample,
     "| Travel cost: round-trip inputs (not doubled)\n")
-cat("\nSITE INVENTORY AND CHOICE-SET COVERAGE\n")
-print(rum_results$tables$inventory, width = Inf)
-print(rum_results$tables$choice_set_coverage, width = Inf)
-cat("\nDESTINATION CHOICE: PRESENCE VS. EXTENT\n")
-print(fixest::etable(rum_results$models$site_presence,
-                    rum_results$models$site_extent, digits = 3))
-cat("\nANNUAL TRIP FREQUENCY: PRESENCE VS. EXTENT\n")
-print(fixest::etable(rum_results$models$frequency_presence,
-                    rum_results$models$frequency_extent, digits = 3))
-if (!is.null(rum_results$models$frequency_state)) {
-  cat("\nTRIP FREQUENCY WITH STATE FIXED EFFECTS (ROBUSTNESS)\n")
-  print(fixest::etable(rum_results$models$frequency_state$presence,
-                      rum_results$models$frequency_state$extent, digits = 3))
-}
-cat("\nSITE-ATTRIBUTE EFFECTS: CHOICE ODDS RATIOS (95% CI)\n")
-print(rum_results$tables$site_choice_effects, n = Inf, width = Inf)
-cat("\nMANGROVE ATTRIBUTE: MONETARY EQUIVALENT FOR A CHOSEN SITE (95% CI)\n")
-print(rum_results$tables$mangrove_money, n = Inf, width = Inf)
-cat("\nFREQUENCY RESPONSE TO RECREATION ACCESSIBILITY\n")
-print(rum_results$tables$frequency_effects, n = Inf, width = Inf)
-cat("\nMODEL FIT AND REPRESENTED POPULATION\n")
-print(rum_results$tables$model_fit, n = Inf, width = Inf)
-print(rum_results$tables$population_coverage, width = Inf)
-if (!is.null(rum_results$tables$site_marginals)) {
-  cat("\nTOP 15 SITES BY ABSOLUTE LINKED MARGINAL ANNUAL MANGROVE VALUE\n")
-  print(rum_results$tables$site_marginals %>%
-          slice_max(order_by = abs(linked_annual_dollars_per_ha),
-                    n = 15, with_ties = FALSE), n = Inf, width = Inf)
-}
-cat("\nFIGURES\n")
-print(rum_results$figures$site_choice_odds)
-print(rum_results$figures$frequency_fit)
-if (!is.null(rum_results$figures$site_marginals)) {
-  print(rum_results$figures$site_marginals)
-}
-cat("\nFLORIDA ORIGIN SAMPLE\n")
-print(rum_results$tables$florida_coverage, width = Inf)
+print(rum_results$tables$inventory,width=Inf)
+print(rum_results$tables$choice_set_coverage,width=Inf)
+cat("\nDESTINATION CHOICE: PRESENCE + LOG EXTENT\n")
+print(fixest::etable(rum_results$models$site_progression,digits=3))
 cat("\nGEOGRAPHIC SENSITIVITY: DESTINATION CHOICE\n")
-cat("Columns: All origins presence | Florida presence | All origins extent | Florida extent\n")
-print(fixest::etable(
-  rum_results$models$site_presence,
-  rum_results$models$florida$site_presence,
-  rum_results$models$site_extent,
-  rum_results$models$florida$site_extent, digits = 3
-))
-cat("\nGEOGRAPHIC SENSITIVITY: ANNUAL FREQUENCY\n")
-cat("Columns: All origins presence | Florida presence | All origins extent | Florida extent\n")
-print(fixest::etable(
-  rum_results$models$frequency_presence,
-  rum_results$models$florida$frequency_presence,
-  rum_results$models$frequency_extent,
-  rum_results$models$florida$frequency_extent, digits = 3
-))
-cat("\nPARK-AREA FUNCTIONAL FORM SENSITIVITY\n")
-print(fixest::etable(
-  rum_results$models$site_extent,
-  rum_results$models$site_extent_quadratic, digits = 3
-))
-print(rum_results$tables$site_sensitivity, n = Inf, width = Inf)
-cat("\nResults available in rum_results$models, $tables, $figures, and $data.\n")
+print(fixest::etable(m_site_joint,rum_results$models$florida$site_joint,digits=3))
+cat("\nANNUAL TRIP FREQUENCY: ALL ORIGINS / FLORIDA\n")
+print(fixest::etable(m_freq_joint,rum_results$models$florida$frequency_joint,digits=3))
+print(rum_results$tables$frequency_effects,width=Inf)
+print(rum_results$tables$population_coverage,width=Inf)
+print(rum_results$tables$florida_coverage,width=Inf)
+cat("\nONE-HECTARE RESTORATION: FEASIBLE VISITED PARKS\n")
+print(rum_results$tables$restoration_summary,width=Inf)
+cat("\nOBSERVED MANGROVE COVER VS ZERO: PREDICTED VISITATION\n")
+print(rum_results$tables$visitation_predictions$observed,width=Inf)
+print(rum_results$tables$site_marginals |>
+        filter(calibrated_site_visitor_days>0) |>
+        group_by(intervention) |>
+        arrange(desc(abs(linked_annual_dollars_1ha)),FEATUREID) |>
+        slice_head(n=5) |> ungroup(),n=10,width=Inf)
+cat("\nCALIBRATION AND FUNCTIONAL-FORM ROBUSTNESS\n")
+print(rum_results$robustness$welfare,n=Inf,width=Inf)
+cat("\nResults available in rum_results$models, $tables, $data and $robustness.\n")
 
-writeClipboard(paste(capture.output({ print(fixest::etable(rum_results$models$site_presence, rum_results$models$site_extent)); print(fixest::etable(rum_results$models$frequency_presence, rum_results$models$frequency_extent)); print(rum_results$tables) }), collapse="\r\n"))
+if(.Platform$OS.type=="windows") {
+  writeClipboard(paste(capture.output({
+    print(fixest::etable(rum_results$models$site_progression))
+    print(fixest::etable(m_freq_joint,rum_results$models$florida$frequency_joint))
+    print(rum_results$tables)
+    print(rum_results$robustness$welfare)
+  }),collapse="\r\n"))
+}
 
 rm(
-  cbg_site_model, cbg_site_visits, cbg_annual, site_attributes,
-  site_checks, site_controls, site_terms, needed_site, choice_set_coverage,
-  iv_data, site_marginals, m_site_presence, m_site_extent,
-  m_site_extent_quadratic, m_site_progression, m_freq_presence,
-  m_freq_extent, bp, be, state_models, fit_site_choice, fit_frequency,
-  travel_cost_params, analysis_year, fit_origin_sample,
-  calculate_site_marginals, n_threads, cache_dir, device_sample_path
+  cbg_site_model,cbg_site_visits,cbg_annual,site_attributes,
+  site_checks,site_controls,site_terms,needed_site,choice_set_coverage,
+  site_marginals,m_site_joint,m_site_progression,m_freq_joint,mangrove_joint,
+  fit_site_choice,fit_frequency,systematic_utility,make_annual,
+  mangrove_basis,mangrove_change,linked_welfare,joint_mangrove_p,
+  travel_cost_params,analysis_year,fit_origin_sample,n_threads,cache_dir,
+  counts_path,device_sample_path
 )
