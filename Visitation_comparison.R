@@ -103,17 +103,18 @@ visitation_comparison<-local({
     calibrated="calibrated_visitor_days",
     social="social_media_index"
   )
-  fit_park<-function(outcome,term) {
+  mangrove_terms<-c("mangrove_presence","log_mangrove_ha")
+  fit_park<-function(outcome) {
     fit<-fixest::fepois(
-      reformulate(c(term,controls),response=outcome),
+      reformulate(c(mangrove_terms,controls),response=outcome),
       data=d,
       vcov="hetero",
       glm.iter=100
     )
     if (stats::nobs(fit)!=nrow(d) ||
-        !all(c(term,controls) %in% names(coef(fit))) ||
+        !all(c(mangrove_terms,controls) %in% names(coef(fit))) ||
         !isTRUE(fit$convStatus)) {
-      stop("Incomplete or nonconverged fit: ",outcome," / ",term)
+      stop("Incomplete or nonconverged fit: ",outcome)
     }
     fit
   }
@@ -236,59 +237,95 @@ visitation_comparison<-local({
     p
   })
   grid_controls<-setdiff(controls,"log_park_area")
-  fit_grid<-function(term) {
+  fit_grid<-function() {
     z<-g |> filter(grid_eligible) |> st_drop_geometry()
-    if (nrow(z)<=length(grid_controls)+2L) {
+    if(nrow(z)<=length(grid_controls)+length(mangrove_terms)+1L) {
       stop("Too few eligible grid cells to estimate the proposed grid model.")
     }
-    if (nrow(z)<30L) warning("Fewer than 30 grid cells; inference may be unreliable.")
+    if(nrow(z)<30L) warning("Fewer than 30 grid cells; inference may be unreliable.")
     fit<-fixest::fepois(
-      reformulate(c(term,grid_controls),response="social_media_index"),
+      reformulate(c(mangrove_terms,grid_controls),response="social_media_index"),
       data=z,vcov="hetero",glm.iter=100
     )
-    if (stats::nobs(fit)!=nrow(z) || !term %in% names(coef(fit)) ||
-        !isTRUE(fit$convStatus)) {
-      stop("Incomplete, unidentified or nonconverged grid fit: ",term)
+    if(stats::nobs(fit)!=nrow(z) || !isTRUE(fit$convStatus)) {
+      stop("Incomplete or nonconverged grid fit.")
     }
-    omitted<-setdiff(grid_controls,names(coef(fit)))
-    if (length(omitted)) warning("Grid controls dropped: ",paste(omitted,collapse=", "))
+    omitted<-setdiff(c(mangrove_terms,grid_controls),names(coef(fit)))
+    if(length(omitted)) warning("Grid terms dropped: ",paste(omitted,collapse=", "))
     fit
   }
-  models<-list(
-    Presence=c(
-      list(rum=rum_results$models$site_presence),
-      purrr::map(outcomes,fit_park,term="mangrove_presence"),
-      list(grid=fit_grid("mangrove_presence"))
-    ),
-    Extent=c(
-      list(rum=rum_results$models$site_extent),
-      purrr::map(outcomes,fit_park,term="log_mangrove_ha"),
-      list(grid=fit_grid("log_mangrove_ha"))
-    )
+
+  models<-c(
+    list(rum=rum_results$models$site_joint),
+    purrr::map(outcomes,fit_park),
+    list(grid=fit_grid())
   )
 
-  # Mangrove response ratios
-  effects<-purrr::imap_dfr(models,\(fits,specification) {
-    term<-if (specification=="Presence") "mangrove_presence" else "log_mangrove_ha"
-    increment<-if (specification=="Presence") 1 else log(2)
-    purrr::imap_dfr(fits,\(fit,model) {
-      ct<-fixest::coeftable(fit)
-      b<-unname(ct[term,1])
-      se<-unname(ct[term,2])
-      tibble(
-        specification=specification,
-        model=model,
-        estimate=b,
-        se=se,
-        p_value=unname(ct[term,4]),
-        percent_change=100*expm1(increment*b),
-        ci_low=100*expm1(increment*(b-1.96*se)),
-        ci_high=100*expm1(increment*(b+1.96*se))
-      )
+  # Predicted visitation with observed cover versus zero, and an area gradient.
+  # For aggregate log-link PPML, changes at a common area are exact response ratios.
+  r<-rum_results$tables$visitation_predictions
+  max_grid<-as.numeric(quantile(g$mangrove_ha[g$grid_eligible & g$mangrove_ha>0],.90))
+  stopifnot(is.finite(max_grid),max_grid>0)
+  area<-r$curves$mangrove_ha[r$curves$mangrove_ha<=min(r$max_area,max_grid)]
+  stopifnot(length(area)>1L)
+
+  aggregate_effects<-purrr::imap(models[names(models)!="rum"],function(fit,model) {
+    z<-if(model=="grid") g |> filter(grid_eligible) |> sf::st_drop_geometry() else d
+    n_units<-if(model=="grid") sum(z$mangrove_ha>0) else length(r$observed_ids)
+    b<-coef(fit)
+    supported<-all(mangrove_terms %in% names(b)) &&
+      any(z$mangrove_ha==0) && any(z$mangrove_ha>0)
+    if(!supported) return(list(
+      observed=tibble(model=model,n_units=n_units,percent_change=NA_real_,ci_low=NA_real_,ci_high=NA_real_),
+      curves=tibble(model=model,mangrove_ha=area,percent_change=NA_real_,ci_low=NA_real_,ci_high=NA_real_)))
+    b<-b[mangrove_terms]
+    S<-vcov(fit)[mangrove_terms,mangrove_terms,drop=FALSE]
+    z<-if(model=="grid") filter(z,mangrove_ha>0) else filter(z,FEATUREID %in% r$observed_ids)
+    stopifnot(nrow(z)==n_units,all(z$mangrove_ha>0))
+    X<-cbind(mangrove_presence=1,log_mangrove_ha=log1p(z$mangrove_ha))
+    # Model predictions for the same units with mangrove terms set to zero.
+    z0<-z |> mutate(mangrove_presence=0L,log_mangrove_ha=0,mangrove_ha=0)
+    mu0<-as.numeric(predict(fit,newdata=z0,type="response"))
+    mu1<-mu0*exp(drop(X%*%b))
+    stopifnot(length(mu0)==nrow(z),all(is.finite(mu0)),all(is.finite(mu1)),
+              sum(mu0)>0,sum(mu1)>0)
+    log_ratio<-log(sum(mu1)/sum(mu0))
+    L<-drop(crossprod(X,mu1))/sum(mu1)
+    se<-sqrt(max(0,drop(t(L)%*%S%*%L)))
+    observed<-tibble(model=model,n_units=n_units,
+      percent_change=100*expm1(log_ratio),ci_low=100*expm1(log_ratio-1.96*se),
+      ci_high=100*expm1(log_ratio+1.96*se))
+    X<-cbind(mangrove_presence=as.numeric(area>0),log_mangrove_ha=log1p(area))
+    eta<-drop(X%*%b)
+    se<-sqrt(pmax(0,rowSums((X%*%S)*X)))
+    curves<-tibble(model=model,mangrove_ha=area,
+      percent_change=100*expm1(eta),ci_low=100*expm1(eta-1.96*se),
+      ci_high=100*expm1(eta+1.96*se))
+    list(observed=observed,curves=curves)
+  })
+  observed<-bind_rows(
+    r$observed |> select(model,n_units,percent_change,ci_low,ci_high),
+    purrr::map_dfr(aggregate_effects,"observed"))
+  curves<-bind_rows(filter(r$curves,mangrove_ha %in% area),
+    purrr::map_dfr(aggregate_effects,"curves"))
+  stopifnot(nrow(observed)==5L,!anyDuplicated(observed$model),
+            nrow(curves)==5L*length(area),!anyDuplicated(curves[c("model","mangrove_ha")]))
+
+  joint_p<-purrr::map_dbl(models,function(fit) {
+    # A dropped mangrove term means the intended two-term test is unavailable.
+    if(!all(mangrove_terms %in% names(coef(fit)))) return(NA_real_)
+    tryCatch({
+      test<-fixest::wald(fit,keep="^(mangrove_presence|log_mangrove_ha)$",print=FALSE)
+      stopifnot(length(test[["p"]])==1L,is.finite(test[["p"]]),test[["df1"]]==2L)
+      as.numeric(test[["p"]])
+    },error=function(e) {
+      warning("Joint mangrove Wald test unavailable: ",conditionMessage(e))
+      NA_real_
     })
   })
 
-  list(data=d,grid_data=g,models=models,effects=effects)
+  list(data=d,grid_data=g,models=models,observed=observed,curves=curves,
+       joint_p=joint_p,n_reference=r$n_reference,max_area=max(area))
 })
 
 # Grid sample summary ----------------------------------------------------
