@@ -778,6 +778,7 @@ florida<-local({
     models=list(site_joint=site_joint,frequency_joint=frequency_joint),
     coverage=tibble(
       origin_cbgs=nrow(annual),
+      represented_parks=n_distinct(model$FEATUREID),
       represented_population=sum(annual$cbg_population),
       device_visitor_days=sum(annual$device_visitor_days),
       calibrated_visitor_days=sum(annual$calibrated_visitor_days),
@@ -787,11 +788,50 @@ florida<-local({
   )
 })
 
+# Destination sample sensitivity: marine waterfront parks ----------------
+waterfront<-local({
+  model<-cbg_site_model |>
+    filter(marine_waterfront==1L) |>
+    group_by(CENSUS_BLOCK_GROUP_ID) |>
+    filter(any(device_visitor_days>0)) |>
+    ungroup()
+  stopifnot(nrow(model)>0L,n_distinct(model$mangrove_presence)==2L)
+
+  site_joint<-fit_site_choice(
+    mangrove_joint,setdiff(site_controls,"marine_waterfront"),data=model
+  )
+
+  model$V_joint<-systematic_utility(site_joint,model)
+  annual<-make_annual(model,site_joint)
+  stopifnot(nrow(annual)==n_distinct(model$CENSUS_BLOCK_GROUP_ID),
+            all(annual$device_visitor_days>0))
+  frequency_joint<-fit_frequency("monetary_iv_joint",data=annual)
+
+  list(
+    models=list(site_joint=site_joint,frequency_joint=frequency_joint),
+    coverage=tibble(
+      origin_cbgs=nrow(annual),
+      eligible_parks=sum(site_attributes$marine_waterfront==1L),
+      represented_parks=n_distinct(model$FEATUREID),
+      represented_population=sum(annual$cbg_population),
+      device_visitor_days=sum(annual$device_visitor_days),
+      calibrated_visitor_days=sum(annual$calibrated_visitor_days),
+      share_calibrated_visitor_days=sum(annual$calibrated_visitor_days)/
+        sum(cbg_annual$calibrated_visitor_days)
+    ),
+    inventory=site_attributes |>
+      count(marine_waterfront,mangrove_presence,name="parks") |>
+      tidyr::complete(marine_waterfront=0:1,mangrove_presence=0:1,
+                      fill=list(parks=0L))
+  )
+})
+
 # Retained estimates and welfare summaries --------------------------------
 rum_results<-local({
   coverage<-cbg_annual |>
     summarise(
       origin_cbgs=n(),mainland_sites=nrow(site_attributes),
+      represented_parks=n_distinct(cbg_site_model$FEATUREID),
       represented_population=sum(cbg_population),
       observed_device_visitor_days=sum(device_visitor_days),
       calibrated_visitor_days=sum(calibrated_visitor_days),
@@ -802,7 +842,9 @@ rum_results<-local({
     "All origins: site choice"=m_site_joint,
     "All origins: annual frequency"=m_freq_joint,
     "Florida: site choice"=florida$models$site_joint,
-    "Florida: annual frequency"=florida$models$frequency_joint
+    "Florida: annual frequency"=florida$models$frequency_joint,
+    "Waterfront: site choice"=waterfront$models$site_joint,
+    "Waterfront: annual frequency"=waterfront$models$frequency_joint
   )
   coefficients<-purrr::imap_dfr(fits,function(fit,model) {
     ct<-fixest::coeftable(fit)
@@ -812,9 +854,10 @@ rum_results<-local({
   model_fit<-purrr::imap_dfr(fits,~tibble(
     model=.y,observations=nobs(.x),aic=AIC(.x)))
   frequency_effects<-tibble(
-    model=c("All origins","Florida origins"),
+    model=c("All origins","Florida origins","Waterfront parks only"),
     coefficient_per_dollar=c(coef(m_freq_joint)[["monetary_iv_joint"]],
-      coef(florida$models$frequency_joint)[["monetary_iv_joint"]])
+      coef(florida$models$frequency_joint)[["monetary_iv_joint"]],
+      coef(waterfront$models$frequency_joint)[["monetary_iv_joint"]])
   ) |>
     mutate(percent_change_visits_per_dollar=100*expm1(coefficient_per_dollar))
   responses<-site_marginals |>
@@ -830,21 +873,24 @@ rum_results<-local({
     )
   list(
     models=list(site_joint=m_site_joint,frequency_joint=m_freq_joint,
-                site_progression=m_site_progression,florida=florida$models),
+                site_progression=m_site_progression,florida=florida$models,
+                waterfront=waterfront$models),
     tables=list(
       inventory=site_checks,choice_set_coverage=choice_set_coverage,
       population_coverage=coverage,florida_coverage=florida$coverage,
+      waterfront_coverage=waterfront$coverage,waterfront_inventory=waterfront$inventory,
       coefficients=coefficients,model_fit=model_fit,frequency_effects=frequency_effects,
       site_marginals=site_marginals,site_responses=responses,
       restoration_summary=restoration_summary,
       visitation_predictions=rum_visitation,
       progression_joint_p=purrr::map_dbl(m_site_progression,joint_mangrove_p),
-      florida_joint_p=joint_mangrove_p(florida$models$site_joint)
+      florida_joint_p=joint_mangrove_p(florida$models$site_joint),
+      waterfront_joint_p=joint_mangrove_p(waterfront$models$site_joint)
     ),
     data=list(cbg_annual=cbg_annual,site_attributes=site_attributes)
   )
 })
-rm(florida,rum_visitation)
+rm(florida,waterfront,rum_visitation)
 
 # Robustness checks -------------------------------------------------------
 rum_results$robustness<-local({
@@ -1370,10 +1416,24 @@ print(rum_results$tables$inventory,width=Inf)
 print(rum_results$tables$choice_set_coverage,width=Inf)
 cat("\nDESTINATION CHOICE: PRESENCE + LOG EXTENT\n")
 print(fixest::etable(rum_results$models$site_progression,digits=3))
-cat("\nGEOGRAPHIC SENSITIVITY: DESTINATION CHOICE\n")
-print(fixest::etable(m_site_joint,rum_results$models$florida$site_joint,digits=3))
-cat("\nANNUAL TRIP FREQUENCY: ALL ORIGINS / FLORIDA\n")
-print(fixest::etable(m_freq_joint,rum_results$models$florida$frequency_joint,digits=3))
+cat("\nESTIMATION SAMPLE SENSITIVITY: DESTINATION CHOICE\n")
+print(fixest::etable(list(
+  "All origins"=m_site_joint,
+  "Florida origins"=rum_results$models$florida$site_joint,
+  "Waterfront parks only"=rum_results$models$waterfront$site_joint
+),digits=3))
+cat("\nMARINE WATERFRONT AND MANGROVE PRESENCE\n")
+print(rum_results$tables$waterfront_inventory,width=Inf)
+cat("\nWATERFRONT MODEL COVERAGE\n")
+print(rum_results$tables$waterfront_coverage,width=Inf)
+cat("\nWATERFRONT MODEL JOINT MANGROVE P-VALUE\n")
+print(rum_results$tables$waterfront_joint_p)
+cat("\nANNUAL TRIP FREQUENCY: ESTIMATION SAMPLE SENSITIVITY\n")
+print(fixest::etable(list(
+  "All origins"=m_freq_joint,
+  "Florida origins"=rum_results$models$florida$frequency_joint,
+  "Waterfront parks only"=rum_results$models$waterfront$frequency_joint
+),digits=3))
 print(rum_results$tables$frequency_effects,width=Inf)
 print(rum_results$tables$population_coverage,width=Inf)
 print(rum_results$tables$florida_coverage,width=Inf)
@@ -1393,7 +1453,16 @@ cat("\nResults available in rum_results$models, $tables, $data and $robustness.\
 if(.Platform$OS.type=="windows") {
   writeClipboard(paste(capture.output({
     print(fixest::etable(rum_results$models$site_progression))
-    print(fixest::etable(m_freq_joint,rum_results$models$florida$frequency_joint))
+    print(fixest::etable(list(
+      "All origins"=m_site_joint,
+      "Florida origins"=rum_results$models$florida$site_joint,
+      "Waterfront parks only"=rum_results$models$waterfront$site_joint
+    )))
+    print(fixest::etable(list(
+      "All origins"=m_freq_joint,
+      "Florida origins"=rum_results$models$florida$frequency_joint,
+      "Waterfront parks only"=rum_results$models$waterfront$frequency_joint
+    )))
     print(rum_results$tables)
     print(rum_results$robustness$welfare)
   }),collapse="\r\n"))
