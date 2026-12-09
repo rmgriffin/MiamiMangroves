@@ -1917,7 +1917,8 @@ local({ # Appendix - Welfare effects of expanding existing mangroves
 local({ # Appendix - Trip-frequency regression table
   models<-list(
     "all_origins"=rum_results$models$frequency_joint,
-    "florida_origins"=rum_results$models$florida$frequency_joint
+    "florida_origins"=rum_results$models$florida$frequency_joint,
+    "waterfront_parks"=rum_results$models$waterfront$frequency_joint
   )
 
   labels<-c(
@@ -1957,7 +1958,7 @@ local({ # Appendix - Trip-frequency regression table
     left_join(d,by="term")
 
   obs<-tibble(
-    term=c("Observations (CBGs)","Population represented"),
+    term=c("Observations (CBGs)","Residential population of origin CBGs"),
     all_origins=scales::comma(c(
       stats::nobs(models$all_origins),
       sum(rum_results$data$cbg_annual$cbg_population)
@@ -1965,6 +1966,10 @@ local({ # Appendix - Trip-frequency regression table
     florida_origins=scales::comma(c(
       stats::nobs(models$florida_origins),
       rum_results$tables$florida_coverage$represented_population
+    ),accuracy=1),
+    waterfront_parks=scales::comma(c(
+      stats::nobs(models$waterfront_parks),
+      rum_results$tables$waterfront_coverage$represented_population
     ),accuracy=1)
   )
 
@@ -1974,25 +1979,42 @@ local({ # Appendix - Trip-frequency regression table
     gt::gt() |>
     gt::cols_label(
       all_origins="All origins",
-      florida_origins="Florida origins"
+      florida_origins="Florida origins",
+      waterfront_parks="Waterfront parks only"
     ) |>
     gt::sub_missing(missing_text="") |>
     gt::cols_align("right",columns=-Characteristic) |>
     project_table(
       title="Annual trip-frequency models",
-      note="Dependent variable: calibrated annual visitor-days per CBG. PPML with log CBG population as an offset and heteroskedasticity-robust standard errors. Population includes nonvisiting residents, so aggregate per-capita demand reflects both participation (extensive margin) and visit frequency among participants (intensive margin), without estimating these margins separately. Monetary inclusive values are derived from the corresponding combined presence and log-extent destination-choice models, re-estimated separately for Florida. * p < 0.05; ** p < 0.01; *** p < 0.001."
+      note=paste(
+        "Dependent variable: calibrated annual visitor-days per CBG to the parks in each specification.",
+        "PPML with log CBG population as an offset and heteroskedasticity-robust standard errors.",
+        "Each model uses the monetary inclusive value from its corresponding destination-choice specification.",
+        "Origins are restricted to CBGs with at least one observed visitor-day in the corresponding park system;",
+        "the waterfront model counts visits only to marine waterfront parks.",
+        "Population includes nonvisiting residents within represented CBGs, so per-capita demand combines",
+        "participation and visit frequency without estimating these margins separately.",
+        "* p < 0.05; ** p < 0.01; *** p < 0.001."
+      )
     )
 
   print(d)
 })
 
-local({ # Appendix - Geographic sensitivity of destination choice
+local({ # Appendix - Estimation sample sensitivity of destination choice
   models<-list(
     all_origins=rum_results$models$site_joint,
-    florida_origins=rum_results$models$florida$site_joint
+    florida_origins=rum_results$models$florida$site_joint,
+    waterfront_parks=rum_results$models$waterfront$site_joint
   )
   joint_p<-c(all_origins=rum_results$tables$progression_joint_p[["Full model"]],
-             florida_origins=rum_results$tables$florida_joint_p)
+             florida_origins=rum_results$tables$florida_joint_p,
+             waterfront_parks=rum_results$tables$waterfront_joint_p)
+  coverage<-list(
+    all_origins=rum_results$tables$population_coverage,
+    florida_origins=rum_results$tables$florida_coverage,
+    waterfront_parks=rum_results$tables$waterfront_coverage
+  )
 
   labels<-c(
     travel_cost_dollars="Round-trip travel cost ($)",
@@ -2034,16 +2056,17 @@ local({ # Appendix - Geographic sensitivity of destination choice
     pivot_wider(names_from=model,values_from=cell)
 
   d<-tibble(term=names(labels)) |>
-    left_join(d,by="term")
+    left_join(d,by="term") |>
+    mutate(waterfront_parks=if_else(term=="marine_waterfront","Not applicable",waterfront_parks))
 
-  obs<-tibble(term=c("Mangrove p-value","Observations (CBG–park pairs)","Origin CBGs"))
+  obs<-tibble(term=c("Mangrove p-value","Observations (CBG–park pairs)","Origin CBGs","Parks in choice sets"))
   for(model in names(models)) {
     p<-joint_p[[model]]
     obs[[model]]<-c(
       if(is.na(p)) "Unavailable" else if(p<.001) "<0.001" else sprintf("%.3f",p),
       scales::comma(stats::nobs(models[[model]]),accuracy=1),
-      scales::comma(if(model=="all_origins") nrow(rum_results$data$cbg_annual)
-                    else rum_results$tables$florida_coverage$origin_cbgs,accuracy=1)
+      scales::comma(coverage[[model]]$origin_cbgs,accuracy=1),
+      scales::comma(coverage[[model]]$represented_parks,accuracy=1)
     )
   }
 
@@ -2052,13 +2075,22 @@ local({ # Appendix - Geographic sensitivity of destination choice
     rename(Characteristic=term) |>
     gt::gt() |>
     gt::cols_label(
-      all_origins="All origins",florida_origins="Florida origins"
+      all_origins="All origins",florida_origins="Florida origins",
+      waterfront_parks="Waterfront parks only"
     ) |>
     gt::sub_missing(missing_text="") |>
     gt::cols_align("right",columns=-Characteristic) |>
     project_table(
-      title="Destination-choice models: all origins and Florida origins",
-      note="Both models include mangrove presence and log extent, use PPML with origin CBG fixed effects and standard errors clustered by origin CBG and park. The Florida model is re-estimated using only Florida origins. The mangrove p-value is from a joint Wald test that both mangrove coefficients equal zero. AIC is not compared across different samples. * p < 0.05; ** p < 0.01; *** p < 0.001."
+      title="Sensitivity of destination choice to estimation sample",
+      note=paste(
+        "All models include mangrove presence and log extent, use PPML with origin CBG fixed effects and standard errors clustered by origin CBG and park.",
+        "The Florida model restricts origins to Florida CBGs.",
+        "The waterfront model restricts alternatives to marine waterfront parks and retains origins with at least one observed visitor-day at a waterfront park in the estimation sample.",
+        "The marine waterfront indicator is omitted from the restricted model because it is constant.",
+        "Parks in choice sets counts distinct destinations represented in the estimation data, including unvisited alternatives.",
+        "The mangrove p-value is from a joint Wald test that both mangrove coefficients equal zero.",
+        "AIC is not compared across different samples. * p < 0.05; ** p < 0.01; *** p < 0.001."
+      )
     )
 
   print(d)
