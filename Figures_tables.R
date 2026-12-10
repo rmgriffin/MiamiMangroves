@@ -10,7 +10,7 @@
 
 # Data for this repository is at https://drive.google.com/drive/folders/1syX_y2lMbo-ETNBXAo24m2FWUK1q60Ux?usp=sharing
 
-pkgs<-c("tidyverse","arrow","sf","shiny","mapgl","gt")
+pkgs<-c("tidyverse","arrow","sf","mapgl","gt")
 
 missing<-pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly=TRUE)]
 if (length(missing)>0) {
@@ -64,8 +64,8 @@ local({ # Park characteristics and visitation
         group_by(FEATUREID) |>
         summarise(
           site_device_pairs=n_distinct(DEVICEID,na.rm=TRUE),
-          median_distance_km=median(outbound_distance_m/1000,na.rm=TRUE),
-          median_duration_min=median(outbound_duration_min,na.rm=TRUE),
+          median_distance_km=project_weighted_quantile(outbound_distance_m/1000,calibrated_visits),
+          median_duration_min=project_weighted_quantile(outbound_duration_min,calibrated_visits),
           .groups="drop"
         ),
       by="FEATUREID"
@@ -76,17 +76,17 @@ local({ # Park characteristics and visitation
       characteristic=c(
         "Total parks",
         "Calibrated annual visitor-days",
-        "Observed device-days",
+        "Observed park device-days",
         "Unique device IDs",
         "Unique device–park combinations",
         "Park area (ha)",
         "Mangrove area (ha)",
         "Beach area (ha)",
-        "Tree canopy (%)",
+        "Tree canopy cover (%)",
         "Impervious cover (%)",
-        "Marine waterfront (%)",
-        "Sports facilities (%)",
-        "Annual visitor-days per park",
+        "Parks with marine waterfront (%)",
+        "Parks with sports facilities (%)",
+        "Calibrated annual visitor-days per park",
         "One-way travel distance (km)",
         "One-way travel time (min)"
       ),
@@ -129,10 +129,10 @@ local({ # Park characteristics and visitation
       label="Devices and visits",
       rows=characteristic %in% c(
         "Calibrated annual visitor-days",
-        "Observed device-days",
+        "Observed park device-days",
         "Unique device IDs",
         "Unique device–park combinations",
-        "Annual visitor-days per park",
+        "Calibrated annual visitor-days per park",
         "One-way travel distance (km)",
         "One-way travel time (min)"
       )
@@ -144,10 +144,10 @@ local({ # Park characteristics and visitation
         "Park area (ha)",
         "Mangrove area (ha)",
         "Beach area (ha)",
-        "Tree canopy (%)",
+        "Tree canopy cover (%)",
         "Impervious cover (%)",
-        "Marine waterfront (%)",
-        "Sports facilities (%)"
+        "Parks with marine waterfront (%)",
+        "Parks with sports facilities (%)"
       )
     ) |>
     gt::row_group_order(
@@ -162,7 +162,7 @@ local({ # Park characteristics and visitation
     ) |>
     project_table(
       title="Park characteristics and recreational visitation, 2024",
-      note="Continuous variables are reported as mean (standard deviation), and binary attributes as percentages. Travel statistics summarize park-level median travel distances and times for visited parks. Unique device IDs are not additive across groups."
+      note="Continuous variables are reported as mean (standard deviation), and binary attributes as percentages. Travel statistics summarize park-level calibrated visitor-day-weighted median one-way travel distances and times for visited parks. The table describes the RUM estimation sample, with one selected park per device-day. Unique device IDs are not additive across groups."
     )
 
   print(d)
@@ -170,7 +170,7 @@ local({ # Park characteristics and visitation
 
 
 df |> # Map of annual visitation for the RUM estimation sample
-  mutate(FEATUREID=as.character(id)) |>
+  mutate(FEATUREID=as.character(id),Name=project_park_name(Name)) |>
   semi_join(site_summary |> dplyr::select(FEATUREID),by="FEATUREID") |>
   left_join(
     site_summary |>
@@ -200,7 +200,7 @@ df |> # Map of annual visitation for the RUM estimation sample
         column="visitor_days_class",
         values=c("< 2,500","2,500 - 9,999","10,000 - 49,999",
                  "50,000 - 249,999","250,000 - 999,999","1,000,000+"),
-        stops=c("#7FC8E3","#42A5D5","#1F78B4","#155A96","#103E73","#08264F"),
+        stops=project_visitation_colors,
         default="#bdbdbd"
       ),
       fill_opacity=.9,
@@ -208,10 +208,10 @@ df |> # Map of annual visitation for the RUM estimation sample
       tooltip="Name"
     ) |>
     mapgl::add_legend(
-      "Calibrated visitor-days, 2024 (RUM sample)",
+      "Calibrated annual visitor-days by park, 2024 (RUM sample)",
       values=c("< 2,500","2,500 - 9,999","10,000 - 49,999",
                "50,000 - 249,999","250,000 - 999,999","1,000,000+"),
-      colors=c("#7FC8E3","#42A5D5","#1F78B4","#155A96","#103E73","#08264F"),
+      colors=project_visitation_colors,
       type="categorical",
       position="bottom-left"
     )
@@ -220,19 +220,22 @@ df |> # Map of annual visitation for the RUM estimation sample
 local({ # Park size and visitation
   d<-site_summary |>
     filter(park_ha>0) |>
-    ggplot(aes(park_ha,calibrated_visitor_days+1,color=mangrove_group)) +
+    ggplot(aes(park_ha,calibrated_visitor_days+1,color=mangrove_group,shape=mangrove_group)) +
     geom_point(alpha=.75,size=1.9) +
+    scale_color_manual(values=c("Mangroves"=project_colors[["mangrove"]],
+                                "No mangroves"=project_colors[["gray"]])) +
+    scale_shape_manual(values=c("Mangroves"=16,"No mangroves"=17)) +
     scale_x_log10(labels=scales::comma) +
     scale_y_log10(labels=scales::comma) +
     labs(
-      title="Park area and recreational visitation",
+      title="Park area and calibrated annual visitation, 2024",
       x="Park area (ha, log scale)",
       y="Calibrated annual visitor-days + 1 (log scale)",
-      color=NULL
+      color=NULL,shape=NULL,
+      caption=project_caption("RUM estimation sample. One is added to calibrated visitor-days to retain parks with zero visitation on the logarithmic axis.")
     ) +
-    theme_minimal(base_size=11) +
+    project_figure() +
     theme(
-      plot.title=element_text(face="bold",size=12),
       panel.grid.minor=element_blank(),
       legend.position="bottom"
     )
@@ -249,17 +252,17 @@ site_summary |> # Calibrated visitor-days by park for high and low visitation pa
   (\(x) bind_rows(
     x |>
       slice_max(annual_visitor_days,n=30,with_ties=FALSE) |>
-      mutate(panel="A. Highest visitation parks"),
+      mutate(panel="(a) Highest visitation parks"),
     x |>
       filter(mangrove_presence==1L) |>
-      mutate(panel="B. Parks with mangroves")
+      mutate(panel="(b) Parks with mangroves")
   ))() |>
   mutate(
-    panel=factor(panel,levels=c("A. Highest visitation parks","B. Parks with mangroves")),
-    site_label=paste0(str_to_title(site_name)," [rank ",rank,"]")
+    panel=factor(panel,levels=c("(a) Highest visitation parks","(b) Parks with mangroves")),
+    site_label=paste0(project_park_name(site_name)," [rank ",rank,"]")
   ) |>
   ggplot(aes(annual_visitor_days,reorder(site_label,annual_visitor_days))) +
-  geom_col() +
+  geom_col(fill=project_colors[["gray"]]) +
   geom_text(
     aes(label=scales::comma(round(annual_visitor_days))),
     hjust=-0.1,
@@ -272,17 +275,17 @@ site_summary |> # Calibrated visitor-days by park for high and low visitation pa
   ) +
   coord_cartesian(clip="off") +
   labs(
-    x="Visitor-days",
+    x="Calibrated annual visitor-days",
     y=NULL,
-    title="Calibrated visitor-days by site, 2024",
-    subtitle="Nationwide RUM estimation sample; site rank shown in brackets"
+    title="Calibrated annual visitor-days by park, 2024",
+    caption=project_caption("RUM estimation sample, all origins. The 30 highest-visitation parks and all parks with mangroves are shown; brackets indicate overall visitation rank.")
   ) +
-  theme_minimal() +
+  project_figure() +
   theme(plot.margin=margin(5.5,35,5.5,5.5))
 
-dfst_model |> # Observed visitor-days per device ID, 2024
+dfst_model |> # Observed park device-days per device, 2024
   st_drop_geometry() |>
-  filter(!is.na(DEVICEID)) |>
+  filter(as.integer(format(as.Date(DAY_IN_FEATURE), "%Y"))==2024, !is.na(DEVICEID)) |>
   group_by(DEVICEID) |>
   summarise(
     n_visits=n(),
@@ -302,7 +305,7 @@ dfst_model |> # Observed visitor-days per device ID, 2024
   ggplot(aes(freq_bin, share_devices, fill=location)) +
   geom_col(color="black", linewidth=.25) +
   scale_fill_manual(
-    values=c("Florida"="white", "Outside Florida"="grey55")) +
+    values=c("Florida"=project_colors[["white"]], "Outside Florida"=project_colors[["gray"]])) +
   geom_text(
     aes(label=if_else(share_devices>=.005,
                       scales::percent(share_devices, accuracy=.1), "")),
@@ -310,139 +313,104 @@ dfst_model |> # Observed visitor-days per device ID, 2024
   ) +
   scale_y_continuous(labels=scales::percent, expand=expansion(mult=c(0,.1))) +
   labs(
-    x="Park visitor-days per device ID",
+    x="Observed park device-days per device",
     y="Share of device IDs",
     fill="Home location",
-    title="Park visits per device ID, 2024"
+    title="Observed park device-days per device in the RUM sample, 2024",
+    caption=project_caption("One selected park per device-day in the RUM estimation sample. Shares are based on uncalibrated unique devices with known home state.")
   ) +
-  theme_minimal()
+  project_figure()
 
-dfst |> # Observed visitor-days per device ID, 2024
-  st_drop_geometry() |>
-  mutate(year=as.integer(format(as.Date(DAY_IN_FEATURE), "%Y"))) |>
-  filter(year==2024, !is.na(DEVICEID)) |>
-  group_by(DEVICEID) |>
-  summarise(
-    n_visits=n(),
-    state_fips=first(substr(CENSUS_BLOCK_GROUP_ID[!is.na(CENSUS_BLOCK_GROUP_ID)], 1, 2),
-                     default=NA_character_),
-    .groups="drop"
-  ) |>
-  filter(!is.na(state_fips)) |>
-  mutate(
-    location=factor(if_else(state_fips=="12", "Florida", "Outside Florida"),
-                    levels=c("Florida", "Outside Florida")),
-    freq_bin=cut(n_visits, breaks=c(1,2,3,5,10,25,50,100,250,Inf), right=FALSE,
-                 labels=c("1","2","3-4","5-9","10-24","25-49","50-99","100-249","250+"))
-  ) |>
-  count(freq_bin, location, name="n_devices") |>
-  mutate(share_devices=n_devices/sum(n_devices)) |>
-  ggplot(aes(freq_bin, share_devices, fill=location)) +
-  geom_col(color="black", linewidth=.25) +
-  scale_fill_manual(
-    values=c("Florida"="white", "Outside Florida"="grey55")) +
-  geom_text(
-    aes(label=if_else(share_devices>=.005,
-                      scales::percent(share_devices, accuracy=.1), "")),
-    position=position_stack(vjust=.5), size=3
-  ) +
-  scale_y_continuous(labels=scales::percent, expand=expansion(mult=c(0,.1))) +
-  labs(
-    x="Park visitor-days per device ID",
-    y="Share of device IDs",
-    fill="Home location",
-    title="Park visitor-days per device ID, 2024"
-  ) +
-  theme_minimal()
-
-dfst |> # Number of parks visited per device-day
-  st_drop_geometry() |>
-  mutate(year=as.integer(format(as.Date(DAY_IN_FEATURE), "%Y"))) |>
-  filter(year==2024, !is.na(DEVICEID), !is.na(DAY_IN_FEATURE), !is.na(FEATUREID)) |>
-  distinct(DEVICEID, DAY_IN_FEATURE, FEATUREID) |>
-  count(DEVICEID, DAY_IN_FEATURE, name="n_parks") |>
-  mutate(n_parks=factor(if_else(n_parks>=6, "6+", as.character(n_parks)),
-                        levels=c("1","2","3","4","5","6+"))) |>
-  count(n_parks, name="n_device_days") |>
-  mutate(share_device_days=n_device_days/sum(n_device_days)) |>
-  ggplot(aes(n_parks, share_device_days)) +
-  geom_col() +
-  geom_text(aes(label=scales::percent(share_device_days, accuracy=.1)),
-            vjust=-.3, size=3) +
-  scale_y_continuous(labels=scales::percent, expand=expansion(mult=c(0,.1))) +
-  labs(
-    x="Distinct parks visited in one day",
-    y="Share of device-days",
-    title="Number of parks visited per device-day, 2024"
-  ) +
-  theme_minimal()
-
-dfst |> # Parks most associated with multi-park device-days
-  st_drop_geometry() |>
-  mutate(
-    year=as.integer(format(as.Date(DAY_IN_FEATURE), "%Y")),
-    FEATUREID=trimws(as.character(FEATUREID)),
-    Name=if_else(is.na(Name) | Name=="", paste0("FEATUREID ", FEATUREID), Name)
-  ) |>
-  filter(year==2024, !is.na(DEVICEID), !is.na(DAY_IN_FEATURE), !is.na(FEATUREID)) |>
-  distinct(DEVICEID, DAY_IN_FEATURE, FEATUREID, Name, Jurisdiction) |>
-  add_count(DEVICEID, DAY_IN_FEATURE, name="n_parks") |>
-  group_by(FEATUREID, Name, Jurisdiction) |>
-  summarise(
-    total_visits=n(),
-    multi_park_visits=sum(n_parks>1),
-    share_multi_park=mean(n_parks>1),
-    .groups="drop"
-  ) |>
-  filter(total_visits>=100) |>
-  slice_max(share_multi_park, n=20, with_ties=FALSE) |>
-  mutate(site_label=paste0(Name, " [n=", scales::comma(total_visits), "]")) |>
-  ggplot(aes(share_multi_park, reorder(site_label, share_multi_park))) +
-  geom_col() +
-  geom_text(aes(label=scales::percent(share_multi_park, accuracy=.1)),
-            hjust=-.1, size=3) +
-  scale_x_continuous(labels=scales::percent, expand=expansion(mult=c(0,.18))) +
-  coord_cartesian(clip="off") +
-  labs(
-    x="Share of visits occurring on multi-park visitor-days",
-    y=NULL,
-    title="Parks most often included in multi-park visitor-days, 2024",
-    subtitle="Parks with at least 100 observed visits; visitor-day count shown in brackets"
-  ) +
-  theme_minimal() +
-  theme(plot.margin=margin(5.5,35,5.5,5.5))
-
-dfst |> # Most common same-day park pairs
-  st_drop_geometry() |>
-  mutate(
-    year=as.integer(format(as.Date(DAY_IN_FEATURE), "%Y")),
-    FEATUREID=trimws(as.character(FEATUREID)),
-    park_name=if_else(is.na(Name) | Name=="", paste0("FEATUREID ", FEATUREID), Name)
-  ) |>
-  filter(year==2024, !is.na(DEVICEID), !is.na(DAY_IN_FEATURE), !is.na(FEATUREID)) |>
-  distinct(DEVICEID, DAY_IN_FEATURE, FEATUREID, park_name) |>
-  group_by(DEVICEID, DAY_IN_FEATURE) |>
-  filter(n()>1) |>
-  summarise(parks=list(sort(unique(park_name))), .groups="drop") |>
-  mutate(pair=map(parks, \(x) combn(x, 2, FUN=\(z) paste(z, collapse=" + ")))) |>
-  select(-parks) |>
-  unnest_longer(pair) |>
-  count(pair, sort=TRUE, name="n_device_days") |>
-  slice_head(n=20) |>
-  ggplot(aes(n_device_days, reorder(pair, n_device_days))) +
-  geom_col() +
-  geom_text(aes(label=scales::comma(n_device_days)), hjust=-.1, size=3) +
-  scale_x_continuous(labels=scales::comma, expand=expansion(mult=c(0,.15))) +
-  coord_cartesian(clip="off") +
-  labs(
-    x="Visitor-days",
-    y=NULL,
-    title="Most common same-day park pairs, 2024",
-    subtitle="Top 20 pairs visited by the same device on the same day"
-  ) +
-  theme_minimal() +
-  theme(plot.margin=margin(5.5,35,5.5,5.5))
-
+# Multi-park visitation diagnostics (retained for reference)
+# dfst |> # Number of parks visited per device-day
+#   st_drop_geometry() |>
+#   mutate(year=as.integer(format(as.Date(DAY_IN_FEATURE), "%Y"))) |>
+#   filter(year==2024, !is.na(DEVICEID), !is.na(DAY_IN_FEATURE), !is.na(FEATUREID)) |>
+#   distinct(DEVICEID, DAY_IN_FEATURE, FEATUREID) |>
+#   count(DEVICEID, DAY_IN_FEATURE, name="n_parks") |>
+#   mutate(n_parks=factor(if_else(n_parks>=6, "6+", as.character(n_parks)),
+#                         levels=c("1","2","3","4","5","6+"))) |>
+#   count(n_parks, name="n_device_days") |>
+#   mutate(share_device_days=n_device_days/sum(n_device_days)) |>
+#   ggplot(aes(n_parks, share_device_days)) +
+#   geom_col(fill=project_colors[["gray"]]) +
+#   geom_text(aes(label=scales::percent(share_device_days, accuracy=.1)),
+#             vjust=-.3, size=3) +
+#   scale_y_continuous(labels=scales::percent, expand=expansion(mult=c(0,.1))) +
+#   labs(
+#     x="Distinct parks visited in one day",
+#     y="Share of device-days",
+#     title="Number of parks visited per device-day, 2024"
+#   ) +
+#   project_figure()
+#
+# dfst |> # Parks most associated with multi-park device-days
+#   st_drop_geometry() |>
+#   mutate(
+#     year=as.integer(format(as.Date(DAY_IN_FEATURE), "%Y")),
+#     FEATUREID=trimws(as.character(FEATUREID)),
+#     Name=if_else(is.na(Name) | Name=="", paste0("FEATUREID ", FEATUREID), Name)
+#   ) |>
+#   filter(year==2024, !is.na(DEVICEID), !is.na(DAY_IN_FEATURE), !is.na(FEATUREID)) |>
+#   distinct(DEVICEID, DAY_IN_FEATURE, FEATUREID, Name, Jurisdiction) |>
+#   add_count(DEVICEID, DAY_IN_FEATURE, name="n_parks") |>
+#   group_by(FEATUREID, Name, Jurisdiction) |>
+#   summarise(
+#     total_visits=n(),
+#     multi_park_visits=sum(n_parks>1),
+#     share_multi_park=mean(n_parks>1),
+#     .groups="drop"
+#   ) |>
+#   filter(total_visits>=100) |>
+#   slice_max(share_multi_park, n=20, with_ties=FALSE) |>
+#   mutate(site_label=paste0(project_park_name(Name), " [n=", scales::comma(total_visits), "]")) |>
+#   ggplot(aes(share_multi_park, reorder(site_label, share_multi_park))) +
+#   geom_col(fill=project_colors[["gray"]]) +
+#   geom_text(aes(label=scales::percent(share_multi_park, accuracy=.1)),
+#             hjust=-.1, size=3) +
+#   scale_x_continuous(labels=scales::percent, expand=expansion(mult=c(0,.18))) +
+#   coord_cartesian(clip="off") +
+#   labs(
+#     x="Share of visits occurring on multi-park visitor-days",
+#     y=NULL,
+#     title="Parks most often included in multi-park visitor-days, 2024",
+#     caption="Parks with at least 100 observed visits; visitor-day count shown in brackets"
+#   ) +
+#   project_figure() +
+#   theme(plot.margin=margin(5.5,35,5.5,5.5))
+#
+# dfst |> # Most common same-day park pairs
+#   st_drop_geometry() |>
+#   mutate(
+#     year=as.integer(format(as.Date(DAY_IN_FEATURE), "%Y")),
+#     FEATUREID=trimws(as.character(FEATUREID)),
+#     park_name=if_else(is.na(Name) | Name=="", paste0("FEATUREID ", FEATUREID), Name)
+#   ) |>
+#   filter(year==2024, !is.na(DEVICEID), !is.na(DAY_IN_FEATURE), !is.na(FEATUREID)) |>
+#   distinct(DEVICEID, DAY_IN_FEATURE, FEATUREID, park_name) |>
+#   group_by(DEVICEID, DAY_IN_FEATURE) |>
+#   filter(n()>1) |>
+#   summarise(parks=list(sort(unique(park_name))), .groups="drop") |>
+#   mutate(pair=map(parks, \(x) combn(x, 2, FUN=\(z) paste(z, collapse=" + ")))) |>
+#   select(-parks) |>
+#   unnest_longer(pair) |>
+#   count(pair, sort=TRUE, name="n_device_days") |>
+#   slice_head(n=20) |>
+#   ggplot(aes(n_device_days, reorder(pair, n_device_days))) +
+#   geom_col(fill=project_colors[["gray"]]) +
+#   geom_text(aes(label=scales::comma(n_device_days)), hjust=-.1, size=3) +
+#   scale_x_continuous(labels=scales::comma, expand=expansion(mult=c(0,.15))) +
+#   coord_cartesian(clip="off") +
+#   labs(
+#     x="Visitor-days",
+#     y=NULL,
+#     title="Most common same-day park pairs, 2024",
+#     caption="Top 20 pairs visited by the same device on the same day"
+#   ) +
+#   project_figure() +
+#   theme(plot.margin=margin(5.5,35,5.5,5.5))
+#
+#
 
 # Calibration ------------------------------------------------------------
 local({ # Visitor calibration
@@ -490,10 +458,10 @@ local({ # Visitor calibration
       Month="Month",
       park_visitors="Visitors",
       park_devices="Device visits",
-      park_ratio="Visitors/device",
+      park_ratio="Visitors/device visit",
       airport_visitors="Enplanements",
       airport_devices="Device enplanements",
-      airport_ratio="Passengers/device"
+      airport_ratio="Enplanements/device enplanement"
     ) |>
     gt::cols_move_to_end(columns=c(airport_visitors,airport_devices,airport_ratio)) |>
     gt::fmt_number(
@@ -532,17 +500,17 @@ ggplot( # Share of devices classified as enplaned by distance
   geom_text(
     aes(label=paste0("n=", round(n_classified / 1000, 1), "k")),
     vjust=-0.7,
-    size=5
+    size=3.5
   ) +
   scale_x_log10() +
   scale_y_continuous(labels=scales::percent_format()) +
   labs(
-    x="Distance from MIA to fastest ping, km",
+    x="Distance from MIA to fastest ping (km)",
     y="Share classified as enplaned",
-    title="Share of devices classified as enplaned by distance from MIA",
-    #subtitle="2024",
-    #caption=paste("Note: Passengers per observed device equals passenger enplanements", "divided by observed device enplanements.")
-  )
+    title="Share of devices classified as enplaned by distance from MIA, 2024",
+    caption=project_caption("Airport calibration diagnostic. Labels show counts in thousands by distance band.")
+  ) +
+  project_figure()
 
 ggplot( # Median net difference in driving vs device time by distance from MIA
   conus_dist_margin, aes(x=dist_median_km, y=median_drive_time_margin_hr)) +
@@ -552,16 +520,16 @@ ggplot( # Median net difference in driving vs device time by distance from MIA
   geom_text(
     aes(label=paste0("n=", round(n / 1000, 1), "k")),
     vjust=-0.7,
-    size=5
+    size=3.5
   ) +
   scale_x_log10() +
   labs(
-    x="Distance from MIA to fastest ping, km",
-    y="Median drive-time margin, hours",
-    title="Median net difference in driving vs device time by distance from MIA",
-    #subtitle="2024",
-    #caption=paste("Note: Passengers per observed device equals passenger enplanements", "divided by observed device enplanements.")
-  )
+    x="Distance from MIA to fastest ping (km)",
+    y="Median drive-time margin (h)",
+    title="Median drive-time margin by distance from MIA, 2024",
+    caption=project_caption("Airport calibration diagnostic. Labels show counts in thousands by distance band.")
+  ) +
+  project_figure()
 
 
 # Home location stats --------------------------------------------------------------
@@ -577,11 +545,13 @@ dfst_model |> # Origin CBG representation in park-visit device data
   count(freq_bin, name="n_cbgs") |>
   mutate(share_cbgs=n_cbgs / sum(n_cbgs)) |>
   ggplot(aes(freq_bin, share_cbgs)) +
-  geom_col() +
+  geom_col(fill=project_colors[["gray"]]) +
   geom_text(aes(label=scales::percent(share_cbgs, accuracy=0.1)), vjust=-0.3, size=3) +
   scale_y_continuous(labels=scales::percent, expand=expansion(mult=c(0, 0.1))) +
-  labs(x="Frequency of visitor-days across all parks by CBG", y="Share of CBGs",
-       title = "Frequency of visitor-days to all parks by census block group, 2024" )
+  labs(x="Observed park device-days per origin CBG", y="Share of CBGs",
+       title="Observed park device-days by origin census block group, 2024",
+       caption=project_caption("RUM estimation sample. Counts are uncalibrated; each CBG is weighted equally.")) +
+  project_figure()
 
 
 dfst_model |> # Share of visitors by distance band
@@ -608,15 +578,16 @@ dfst_model |> # Share of visitors by distance band
   ) |>
   mutate(share_visitor_days=annual_visitor_days / sum(annual_visitor_days)) |>
   ggplot(aes(distance_band, share_visitor_days)) +
-  geom_col() +
+  geom_col(fill=project_colors[["gray"]]) +
   geom_text(aes(label=scales::percent(share_visitor_days, accuracy=0.1)), vjust=-0.25, size=3) +
   scale_y_continuous(labels=scales::percent, expand=expansion(mult=c(0, 0.12))) +
   labs(
     x="One-way travel distance band",
-    y="Share of annual visitor-days",
-    title="Estimated visitor-days by one-way travel-distance band"
+    y="Share of calibrated annual visitor-days",
+    title="Calibrated annual visitor-days by one-way travel distance, 2024",
+    caption=project_caption("RUM estimation sample. Shares are weighted by calibrated visitor-days among records with nonmissing one-way travel distances.")
   ) +
-  theme_minimal()
+  project_figure()
 
 dfst_model |> # Home location by state and Miami metro
   st_drop_geometry() |>
@@ -654,17 +625,17 @@ dfst_model |> # Home location by state and Miami metro
   mutate(other_rank=cumsum(!origin %in% c("Miami metro","Rest of Florida"))) |>
   filter(origin %in% c("Miami metro","Rest of Florida") | other_rank<=8) |>
   ggplot(aes(annual_visitor_days, reorder(origin, annual_visitor_days))) +
-  geom_col() +
+  geom_col(fill=project_colors[["gray"]]) +
   geom_text(aes(label=scales::percent(share_visitor_days, accuracy=0.1)), hjust=-0.1, size=3) +
   scale_x_continuous(labels=scales::comma, expand=expansion(mult=c(0, 0.18))) +
   coord_cartesian(clip="off") +
   labs(
-    x="Annual visitor-days",
+    x="Calibrated annual visitor-days",
     y=NULL,
-    title="Estimated visitor-days by origin",
-    subtitle="Miami metro, rest of Florida, and top 8 other states"
+    title="Calibrated annual visitor-days by home location, 2024",
+    caption=project_caption("RUM estimation sample. Miami metro (Broward, Miami-Dade and Palm Beach counties), rest of Florida, and eight other states with the highest calibrated visitation. Percentages use all represented origins as the denominator.")
   ) +
-  theme_minimal() +
+  project_figure() +
   theme(plot.margin=margin(5.5, 35, 5.5, 5.5))
 
 dfst_model |> # One-way travel-distance distributions for highest- and lowest-visitation parks
@@ -693,27 +664,25 @@ dfst_model |> # One-way travel-distance distributions for highest- and lowest-vi
       (\(x) bind_rows(
         x |>
           slice_max(annual_visitor_days, n=15, with_ties=FALSE) |>
-          mutate(panel="A. Highest visitation parks"),
+          mutate(panel="(a) Highest visitation parks"),
         x |>
           slice_min(annual_visitor_days, n=15, with_ties=FALSE) |>
-          mutate(panel="B. Lowest visitation parks")
+          mutate(panel="(b) Lowest visitation parks")
       ))() |>
       select(FEATUREID, panel, annual_visitor_days, visitation_rank),
     by="FEATUREID"
   ) |>
   group_by(panel, FEATUREID, Name, annual_visitor_days, visitation_rank) |>
   summarise(
-    p10_distance_km=quantile(distance_km, 0.10, na.rm=TRUE),
-    p25_distance_km=quantile(distance_km, 0.25, na.rm=TRUE),
-    median_distance_km=median(distance_km, na.rm=TRUE),
-    p75_distance_km=quantile(distance_km, 0.75, na.rm=TRUE),
-    p90_distance_km=quantile(distance_km, 0.90, na.rm=TRUE),
+    quantiles=list(setNames(project_weighted_quantile(distance_km,calibrated_visits,c(.10,.25,.50,.75,.90)),
+                            c("p10_distance_km","p25_distance_km","median_distance_km","p75_distance_km","p90_distance_km"))),
     .groups="drop"
   ) |>
+  tidyr::unnest_wider(quantiles) |>
   group_by(panel) |>
   arrange(annual_visitor_days, .by_group=TRUE) |>
   mutate(
-    site_label=paste0(Name, " [rank ", visitation_rank, "]"),
+    site_label=paste0(project_park_name(Name), " [rank ", visitation_rank, "]"),
     site_label_panel=factor(
       paste(panel, site_label, sep="___"),
       levels=unique(paste(panel, site_label, sep="___"))
@@ -735,12 +704,12 @@ dfst_model |> # One-way travel-distance distributions for highest- and lowest-vi
   scale_y_discrete(labels=\(x) sub(".*___", "", x)) +
   scale_x_continuous(labels=scales::comma, expand=expansion(mult=c(0.02, 0.06))) +
   labs(
-    x="Travel distance, km",
+    x="One-way travel distance (km)",
     y=NULL,
     title="One-way travel-distance distributions for highest- and lowest-visitation parks",
-    subtitle="Point is median; dark line is IQR; light line is 10th to 90th percentile"
+    caption=project_caption("RUM estimation sample. Parks are ranked by calibrated annual visitor-days. Points show calibrated visitor-day-weighted medians; dark lines show the interquartile range; light lines show the 10th to 90th percentiles. Brackets show overall calibrated visitation rank.")
   ) +
-  theme_minimal()
+  project_figure()
 
 dfst_model |> # One-way travel-distance distributions for shortest- and furthest-travel-distance parks
   st_drop_geometry() |>
@@ -757,7 +726,7 @@ dfst_model |> # One-way travel-distance distributions for shortest- and furthest
       filter(year==2024, !is.na(distance_km), is.finite(distance_km), distance_km>=0) |>
       group_by(FEATUREID, Name) |>
       summarise(
-        median_distance_km=median(distance_km, na.rm=TRUE),
+        median_distance_km=project_weighted_quantile(distance_km,calibrated_visits),
         annual_visitor_days=sum(calibrated_visits, na.rm=TRUE),
         .groups="drop"
       ) |>
@@ -765,26 +734,24 @@ dfst_model |> # One-way travel-distance distributions for shortest- and furthest
       mutate(visitation_rank=row_number()) |>
       (\(x) bind_rows(
         slice_min(x, median_distance_km, n=15, with_ties=FALSE) |>
-          mutate(panel="A. Shortest-distance parks"),
+          mutate(panel="(a) Shortest-distance parks"),
         slice_max(x, median_distance_km, n=15, with_ties=FALSE) |>
-          mutate(panel="B. Furthest-distance parks")
+          mutate(panel="(b) Furthest-distance parks")
       ))() |>
       select(FEATUREID, panel, visitation_rank),
     by="FEATUREID"
   ) |>
   group_by(panel, FEATUREID, Name, visitation_rank) |>
   summarise(
-    p10_distance_km=quantile(distance_km, .10, na.rm=TRUE),
-    p25_distance_km=quantile(distance_km, .25, na.rm=TRUE),
-    median_distance_km=median(distance_km, na.rm=TRUE),
-    p75_distance_km=quantile(distance_km, .75, na.rm=TRUE),
-    p90_distance_km=quantile(distance_km, .90, na.rm=TRUE),
+    quantiles=list(setNames(project_weighted_quantile(distance_km,calibrated_visits,c(.10,.25,.50,.75,.90)),
+                            c("p10_distance_km","p25_distance_km","median_distance_km","p75_distance_km","p90_distance_km"))),
     .groups="drop"
   ) |>
+  tidyr::unnest_wider(quantiles) |>
   group_by(panel) |>
   arrange(median_distance_km, .by_group=TRUE) |>
   mutate(
-    site_label=paste0(Name, " [rank ", visitation_rank, "]"),
+    site_label=paste0(project_park_name(Name), " [rank ", visitation_rank, "]"),
     site_label_panel=factor(
       paste(panel, site_label, sep="___"),
       levels=unique(paste(panel, site_label, sep="___"))
@@ -803,12 +770,12 @@ dfst_model |> # One-way travel-distance distributions for shortest- and furthest
   scale_y_discrete(labels=\(x) sub(".*___", "", x)) +
   scale_x_continuous(labels=scales::comma, expand=expansion(mult=c(.02,.06))) +
   labs(
-    x="Travel distance, km",
+    x="One-way travel distance (km)",
     y=NULL,
-    title="One-way travel-distance distributions for shortest- and furthest-travel-distance parks",
-    subtitle="Point is median; dark line is IQR; light line is 10th to 90th percentile; visitation rank in brackets"
+    title="One-way travel-distance distributions for parks with shortest and longest median travel distances",
+    caption=project_caption("RUM estimation sample. Parks are ranked by calibrated visitor-day-weighted median one-way travel distance. Points show weighted medians; dark lines show the interquartile range; light lines show the 10th to 90th percentiles. Brackets show overall calibrated visitation rank.")
   ) +
-  theme_minimal()
+  project_figure()
 
 
 local({ # Intercept survey versus mobile-device travel times
@@ -864,26 +831,26 @@ local({ # Intercept survey versus mobile-device travel times
     group_by(source) |>
     mutate(cumulative_share=cumsum(weight)/sum(weight)) |>
     ungroup() |>
-    ggplot(aes(travel_time_min,cumulative_share,color=source)) +
+    ggplot(aes(travel_time_min,cumulative_share,color=source,linetype=source)) +
     geom_step(linewidth=1) +
+    scale_color_manual(values=c(project_colors[["survey"]],project_colors[["mobile"]])) +
+    scale_linetype_manual(values=c("solid","dashed")) +
     scale_y_continuous(labels=scales::percent,limits=c(0,1)) +
     labs(
-      x="One-way travel time (minutes)",
-      y="Cumulative share of visitors",
-      color=NULL,
-      title="Visitor travel times: intercept survey versus mobile-device data",
-      subtitle="Pooled across four intercepted parks",
-      caption=paste(
-        "Mobile-device observations are weighted by calibrated visitor-days,",
+      x="One-way travel time (min)",
+      y="Cumulative share of visitation",
+      color=NULL,linetype=NULL,
+      title="Comparison of one-way visitor travel times across data sources",
+      caption=project_caption(paste(
+        "Pooled across four parks with intercept surveys. Mobile-device observations are weighted by calibrated visitor-days,",
         "with each park's total weight normalized to match its proportion",
         "of valid intercept survey responses. Sample sizes reflect observed",
         "records before reweighting."
-      )
+      ))
     ) +
-    theme_minimal() +
+    project_figure() +
     theme(
-      legend.position="bottom",
-      plot.caption=element_text(hjust=0)
+      legend.position="bottom"
     )
 
 })
@@ -927,7 +894,7 @@ local({ # Positive mangrove attributes
       size=3.5
     ) +
     scale_fill_manual(
-      values=c("TRUE"="#399980","FALSE"="grey65"),
+      values=c("TRUE"=project_colors[["mangrove"]],"FALSE"=project_colors[["gray"]]),
       guide="none"
     ) +
     scale_x_continuous(
@@ -938,12 +905,10 @@ local({ # Positive mangrove attributes
       x="Share of respondents",
       y=NULL,
       title="Perceived positive attributes of mangroves",
-      subtitle=paste0("Respondents answering Q2.4 (n = ",n_valid,")"),
-      caption="Respondents could select up to three attributes; percentages do not sum to 100%."
+      caption=project_caption(paste0("Respondents answering Q2.4 (n = ",n_valid,"). Respondents could select up to three attributes; percentages do not necessarily sum to 100%."))
     ) +
-    theme_minimal() +
+    project_figure() +
     theme(
-      plot.title=element_text(face="bold"),
       panel.grid.major.y=element_blank()
     )
 
@@ -1059,7 +1024,7 @@ local({ # Mangrove awareness and importance in park choice
       data=labels,
       aes(x=x,y=y,label=label),
       fill="white",
-      color="#29333C",
+      color=project_colors[["charcoal"]],
       size=3.5,
       label.padding=grid::unit(.27,"lines"),
       label.r=grid::unit(.15,"lines"),
@@ -1086,19 +1051,11 @@ local({ # Mangrove awareness and importance in park choice
       clip="off"
     ) +
     labs(
-      title="Mangrove awareness and importance in park visitation",
-      subtitle="Flow thickness represents the number of respondents",
-      caption="Respondents unaware of mangroves were not asked about their importance"
+      title="Mangrove awareness and importance in recreational destination choice",
+      caption=project_caption("Flow thickness represents the number of respondents. Respondents unaware of mangroves were not asked about their importance in park choice.")
     ) +
-    theme_void(base_size=11) +
+    project_figure(void=TRUE) +
     theme(
-      plot.title=element_text(face="bold",size=13),
-      plot.subtitle=element_text(color="grey40"),
-      plot.caption=element_text(
-        hjust=0,
-        color="grey45",
-        margin=margin(t=12)
-      ),
       plot.margin=margin(25,50,15,15),
       legend.position="none"
     )
@@ -1113,24 +1070,25 @@ local({ # Distribution of estimated travel costs
       year=as.integer(format(as.Date(DAY_IN_FEATURE), "%Y")),
       travel_cost=rum_travel_cost_dollars
     ) |>
-    filter(year == 2024, !is.na(travel_cost), is.finite(travel_cost), travel_cost >= 0)
+    filter(year==2024, is.finite(travel_cost), travel_cost>=0,
+           is.finite(calibrated_visits), calibrated_visits>0)
 
-  qs <- quantile(d$travel_cost, probs=c(0.25, 0.50, 0.75), na.rm=TRUE)
+  qs <- project_weighted_quantile(d$travel_cost,d$calibrated_visits,c(.25,.50,.75))
 
   ggplot(d, aes(travel_cost, weight=calibrated_visits)) +
-    geom_histogram(bins=40) +
+    geom_histogram(bins=40,fill=project_colors[["gray"]]) +
     geom_vline(xintercept=qs[1], linetype="dashed") +
     geom_vline(xintercept=qs[2], linewidth=0.7) +
     geom_vline(xintercept=qs[3], linetype="dashed") +
     scale_x_continuous(labels=scales::dollar) +
     scale_y_continuous(labels=scales::comma) +
     labs(
-      x="Travel cost",
-      y="Estimated visitor-days",
-      title="Distribution of estimated travel costs",
-      subtitle="Solid line is median; dashed lines are 25th and 75th percentiles"
+      x="Round-trip travel cost ($)",
+      y="Calibrated visitor-days",
+      title="Distribution of estimated round-trip travel costs, 2024",
+      caption=project_caption("RUM estimation sample. The histogram and quartiles are weighted by calibrated visitor-days. Solid line is the median; dashed lines are the 25th and 75th percentiles.")
     ) +
-    theme_minimal()
+    project_figure()
 })
 
 dfst_model |> # Travel cost distribution for highest and lowest parks
@@ -1152,33 +1110,31 @@ dfst_model |> # Travel cost distribution for highest and lowest parks
       filter(year == 2024, !is.na(travel_cost), is.finite(travel_cost), travel_cost >= 0) |>
       group_by(FEATUREID, Name) |>
       summarise(
-        median_travel_cost=median(travel_cost, na.rm=TRUE),
+        median_travel_cost=project_weighted_quantile(travel_cost,calibrated_visits),
         .groups="drop"
       ) |>
       (\(x) bind_rows(
         x |>
           slice_min(median_travel_cost, n=15, with_ties=FALSE) |>
-          mutate(panel="A. Lowest-cost parks"),
+          mutate(panel="(a) Lowest-cost parks"),
         x |>
           slice_max(median_travel_cost, n=15, with_ties=FALSE) |>
-          mutate(panel="B. Highest-cost parks")
+          mutate(panel="(b) Highest-cost parks")
       ))() |>
       select(FEATUREID, panel),
     by="FEATUREID"
   ) |>
   group_by(panel, FEATUREID, Name) |>
   summarise(
-    p10_travel_cost=quantile(travel_cost, 0.10, na.rm=TRUE),
-    p25_travel_cost=quantile(travel_cost, 0.25, na.rm=TRUE),
-    median_travel_cost=median(travel_cost, na.rm=TRUE),
-    p75_travel_cost=quantile(travel_cost, 0.75, na.rm=TRUE),
-    p90_travel_cost=quantile(travel_cost, 0.90, na.rm=TRUE),
+    quantiles=list(setNames(project_weighted_quantile(travel_cost,calibrated_visits,c(.10,.25,.50,.75,.90)),
+                            c("p10_travel_cost","p25_travel_cost","median_travel_cost","p75_travel_cost","p90_travel_cost"))),
     .groups="drop"
   ) |>
+  tidyr::unnest_wider(quantiles) |>
   group_by(panel) |>
   arrange(median_travel_cost, .by_group=TRUE) |>
   mutate(
-    site_label=Name,
+    site_label=project_park_name(Name),
     site_label_panel=factor(
       paste(panel, site_label, sep="___"),
       levels=rev(paste(panel, site_label, sep="___"))
@@ -1186,19 +1142,21 @@ dfst_model |> # Travel cost distribution for highest and lowest parks
   ) |>
   ungroup() |>
   ggplot(aes(median_travel_cost, site_label_panel)) +
-  geom_errorbarh(aes(xmin=p10_travel_cost, xmax=p90_travel_cost), height=0, alpha=0.25) +
-  geom_errorbarh(aes(xmin=p25_travel_cost, xmax=p75_travel_cost), height=0.18) +
+  geom_segment(aes(x=p10_travel_cost,xend=p90_travel_cost,y=site_label_panel,yend=site_label_panel),
+               alpha=.25,linewidth=1) +
+  geom_segment(aes(x=p25_travel_cost,xend=p75_travel_cost,y=site_label_panel,yend=site_label_panel),
+               linewidth=1.6) +
   geom_point(size=1.8) +
   facet_wrap(~panel, scales="free_y", ncol=1) +
   scale_y_discrete(labels=\(x) sub(".*___", "", x)) +
   scale_x_continuous(labels=scales::dollar) +
   labs(
-    x="Travel cost",
+    x="Round-trip travel cost ($)",
     y=NULL,
-    title="Travel-cost distributions for lowest- and highest-cost parks",
-    subtitle="Point is median; dark line is IQR; light line is 10th to 90th percentile"
+    title="Round-trip travel-cost distributions for lowest- and highest-cost parks",
+    caption=project_caption("RUM estimation sample. Parks are ranked by calibrated visitor-day-weighted median round-trip travel cost. Points show weighted medians; dark lines show the interquartile range; light lines show the 10th to 90th percentiles.")
   ) +
-  theme_minimal()
+  project_figure()
 
 local({ # Income data sources
   d<-readr::read_csv(
@@ -1252,22 +1210,8 @@ local({ # Destination-choice regression table
   )
   joint_p<-setNames(rum_results$tables$progression_joint_p,names(models))
 
-  labels<-c(
-    travel_cost_dollars="Round-trip travel cost ($)",
-    mangrove_presence="Mangroves present",
-    log_mangrove_ha="Log(1 + mangrove ha)",
-    log_beach_ha="Log(1 + beach ha)",
-    tree_canopy_pct="Tree canopy (%)",
-    impervious_pct="Impervious cover (%)",
-    log_park_area="Log(park ha)",
-    sports_facilities="Sports facilities present",
-    marine_waterfront="Marine waterfront"
-  )
+  labels<-project_regression_labels
 
-  fmt<-function(x) {
-    ifelse(abs(x)<.01 & x!=0,sprintf("%.5f",x),
-           ifelse(abs(x)<.1 & x!=0,sprintf("%.4f",x),sprintf("%.3f",x)))
-  }
 
   d<-purrr::imap_dfr(models,\(fit,model) {
     ct<-fixest::coeftable(fit)
@@ -1280,13 +1224,7 @@ local({ # Destination-choice regression table
     )
   }) |>
     mutate(
-      stars=case_when(
-        p_value<.001~"***",
-        p_value<.01~"**",
-        p_value<.05~"*",
-        TRUE~""
-      ),
-      cell=paste0(fmt(estimate),stars," (",fmt(se),")")
+      cell=project_coefficient(estimate,se,p_value)
     ) |>
     dplyr::select(term,model,cell) |>
     pivot_wider(names_from=model,values_from=cell)
@@ -1294,11 +1232,11 @@ local({ # Destination-choice regression table
   d<-tibble(term=names(labels)) |>
     left_join(d,by="term")
 
-  obs<-tibble(term=c("Mangrove p-value","Observations (CBG–park pairs)","AIC"))
+  obs<-tibble(term=c("Mangrove joint p-value","Observations (CBG–park pairs)","AIC"))
   for(model in names(models)) {
     p<-joint_p[[model]]
     obs[[model]]<-c(
-      if(is.na(p)) "Unavailable" else if(p<.001) "<0.001" else sprintf("%.3f",p),
+      project_p_value(p),
       scales::comma(c(stats::nobs(models[[model]]),stats::AIC(models[[model]])),accuracy=1)
     )
   }
@@ -1315,8 +1253,8 @@ local({ # Destination-choice regression table
     gt::sub_missing(missing_text="") |>
     gt::cols_align("right",columns=-Characteristic) |>
     project_table(
-      title="Destination-choice models",
-      note="All models include mangrove presence and log extent, use PPML with origin CBG fixed effects and standard errors clustered by origin CBG and park. The mangrove p-value is from a joint Wald test that both mangrove coefficients equal zero. AIC is based on the working Poisson likelihood and compared on the same sample. * p < 0.05; ** p < 0.01; *** p < 0.001."
+      title="Models of recreational destination choice",
+      note="All models include mangrove presence and log mangrove area, use PPML with origin CBG fixed effects and standard errors clustered by origin CBG and park. The mangrove joint p-value is from a joint Wald test that both mangrove coefficients equal zero. AIC is based on the working Poisson likelihood and compared on the same sample. * p < 0.05; ** p < 0.01; *** p < 0.001."
     )
 
   print(d)
@@ -1345,7 +1283,7 @@ local({ # One-hectare mangrove restoration welfare
     ungroup() |>
     mutate(
       site_label=paste0(
-        stringr::str_to_title(site_name)," (",
+        project_park_name(site_name)," (",
         scales::comma(calibrated_site_visitor_days,accuracy=1),")"
       ),
       welfare_per_visit=linked_annual_dollars_1ha/
@@ -1387,8 +1325,8 @@ local({ # One-hectare mangrove restoration welfare
   }
 
   panels<-c(
-    "A. Welfare per park visitor-day ($)",
-    "B. Annual welfare ($)"
+    "(a) Welfare change per park visitor-day ($)",
+    "(b) Annual welfare change ($)"
   )
 
   components<-d |>
@@ -1436,8 +1374,8 @@ local({ # One-hectare mangrove restoration welfare
     "Establishment adds mangroves to a park with none; expansion adds to an existing stand.",
     "Feasibility requires marine waterfront and at least one hectare each of non-canopy and non-mangrove area, not ecological suitability.",
     "Mangrove and canopy contributions are calculated using a Shapley decomposition, which allocates the nonlinear interaction between the two attributes equally and ensures that their contributions sum to net restoration welfare.",
-    "Panel A divides system-wide welfare changes by observed calibrated visitor-days at the affected park.",
-    "Black points show net welfare, including substitution and trip-frequency responses.",
+    "Panel (a) divides system-wide welfare changes by baseline calibrated visitor-days at the affected park.",
+    "Parentheses show baseline calibrated annual visitor-days at each intervention park. Black points show net welfare, including destination substitution and trip-frequency responses.",
     "Point estimates; no confidence intervals shown."
   )
 
@@ -1470,53 +1408,40 @@ local({ # One-hectare mangrove restoration welfare
     ) +
     scale_fill_manual(
       values=c(
-        Mangroves="#B46B55",
-        `Tree canopy`="#399980"
+        Mangroves=project_colors[["mangrove"]],
+        `Tree canopy`=project_colors[["canopy"]]
       )
     ) +
     scale_x_continuous(
       breaks=function(limits) {
         if(max(abs(limits))>1e4) {
           scales::breaks_extended(n=5)(limits)
-        } else {
+        } else if(diff(limits)>=20) {
           scales::breaks_width(5)(limits)
+        } else {
+          scales::breaks_extended(n=6)(limits)
         }
       },
       labels=scales::label_dollar(
-        accuracy=.01,
         scale_cut=scales::cut_short_scale()
       )
     ) +
     labs(
-      title="Recreational welfare effects of mangrove restoration",
-      subtitle="One additional hectare at each park; parentheses show calibrated annual visitor-days",
-      x="Change in recreational welfare",
+      title="Recreational welfare effects of one-hectare mangrove restoration",
+      x="Recreational welfare change",
       y=NULL,fill=NULL,
-      caption=caption
+      caption=project_caption(caption)
     ) +
-    theme_minimal(base_size=11) +
+    project_figure() +
     theme(
-      plot.title=element_text(face="bold",size=12),
       strip.text=element_text(face="bold"),
       axis.text.y=element_text(hjust=0),
       panel.grid.major.y=element_blank(),
       panel.grid.minor=element_blank(),
       legend.position="bottom",
-      plot.caption.position="plot",
-      plot.caption=element_text(hjust=0),
       panel.spacing.x=grid::unit(1.5,"lines")
     )
 
-  if(requireNamespace("ggtext",quietly=TRUE)) {
-    p<-p+theme(
-      plot.caption=ggtext::element_textbox_simple(
-        size=9,hjust=0,halign=0,
-        width=grid::unit(1,"npc")
-      )
-    )
-  } else {
-    p<-p+labs(caption=stringr::str_wrap(caption,width=115))
-  }
 
   print(p)
 })
@@ -1526,27 +1451,14 @@ local({ # One-hectare mangrove restoration welfare
 
 local({ # Mangrove associations across visitation models
 
-  labels<-c(
-    rum="Mobile device RUM",
-    device="Mobile device PPML",
-    calibrated="Calibrated mobile device PPML",
-    social="Social media PPML (parks)",
-    grid="Social media PPML (grid)"
-  )
-
-  colors<-c(
-    rum="#222222",
-    device="#0072B2",
-    calibrated="#56B4E9",
-    social="#009E73",
-    grid="#D55E00"
-  )
+  labels<-project_model_labels
+  colors<-project_model_colors
 
   line_types<-c(
     rum="solid",
     device="dashed",
     calibrated="dotdash",
-    social="solid",
+    social="dotted",
     grid="longdash"
   )
 
@@ -1645,10 +1557,10 @@ local({ # Mangrove associations across visitation models
     mutate(model=factor(model,levels=names(labels)))
 
   caption<-paste(
-    "Estimated relative visitation across mangrove extent, holding all other modeled attributes constant.",
-    "RUM estimates represent relative destination-choice rates; aggregate PPML estimates represent relative expected visitation or social media index values.",
+    "Percentage differences are relative to an otherwise equivalent location without mangroves, holding all other modeled attributes constant.",
+    "RUM estimates represent relative destination-choice rates for otherwise equivalent alternatives; aggregate PPML estimates represent relative expected visitation or social media index values.",
     "Curves are restricted to the overlapping observed range of positive mangrove areas across parks and grid cells.",
-    "Bottom and top rug marks show observed mangrove areas at parks and grid cells within the displayed range, respectively.",
+    "Bottom and top rug marks show observed mangrove areas at parks and grid cells within the common positive range, respectively.",
     "Shading shows pointwise 95% confidence intervals incorporating covariance between mangrove coefficients.",
     "Joint Wald p-values test both mangrove coefficients."
   )
@@ -1676,6 +1588,7 @@ local({ # Mangrove associations across visitation models
       data=filter(
         observed,
         sample=="Parks",
+        mangrove_ha>=min_area,
         mangrove_ha<=max_area
       ),
       aes(x=mangrove_ha),
@@ -1688,12 +1601,13 @@ local({ # Mangrove associations across visitation models
       data=filter(
         observed,
         sample=="Grid",
+        mangrove_ha>=min_area,
         mangrove_ha<=max_area
       ),
       aes(x=mangrove_ha),
       inherit.aes=FALSE,
       sides="t",
-      color="#D55E00",alpha=.45,
+      color=project_colors[["grid"]],alpha=.45,
       length=grid::unit(.025,"npc")
     ) +
     scale_color_manual(
@@ -1726,32 +1640,19 @@ local({ # Mangrove associations across visitation models
       linetype=guide_legend(ncol=2,byrow=TRUE)
     ) +
     labs(
-      title="Mangrove associations across visitation models",
+      title="Mangrove associations with visitation across models",
       x="Mangrove area (ha)",
       y="Estimated relative difference in visitation (%)",
-      caption=caption
+      caption=project_caption(caption)
     ) +
-    theme_minimal(base_size=11) +
+    project_figure() +
     theme(
-      plot.title=element_text(face="bold",size=12),
       panel.grid.minor=element_blank(),
       legend.position="bottom",
       legend.key.width=grid::unit(2.2,"lines"),
-      legend.text=element_text(size=9),
-      plot.caption.position="plot",
-      plot.caption=element_text(hjust=0,size=9)
+      legend.text=element_text(size=9)
     )
 
-  if(requireNamespace("ggtext",quietly=TRUE)) {
-    p<-p+theme(
-      plot.caption=ggtext::element_textbox_simple(
-        size=9,hjust=0,halign=0,
-        width=grid::unit(1,"npc")
-      )
-    )
-  } else {
-    p<-p+labs(caption=stringr::str_wrap(caption,width=115))
-  }
 
   print(p)
 })
@@ -1773,7 +1674,7 @@ local({ # Appendix - Welfare effects of expanding existing mangroves
     ) |>
     mutate(
       site_label=paste0(
-        stringr::str_to_title(site_name)," (",
+        project_park_name(site_name)," (",
         scales::comma(calibrated_site_visitor_days,accuracy=1),")"
       ),
       site=factor(FEATUREID,levels=rev(FEATUREID)),
@@ -1784,8 +1685,8 @@ local({ # Appendix - Welfare effects of expanding existing mangroves
   labels<-setNames(d$site_label,d$FEATUREID)
 
   panels<-c(
-    "A. Welfare per park visitor-day ($)",
-    "B. Annual welfare ($)"
+    "(a) Welfare change per park visitor-day ($)",
+    "(b) Annual welfare change ($)"
   )
 
   components<-d |>
@@ -1832,8 +1733,8 @@ local({ # Appendix - Welfare effects of expanding existing mangroves
     "All",nrow(d),"feasible visited parks with existing mangroves are shown, ranked by absolute annual welfare change.",
     "Feasibility requires marine waterfront and at least one hectare each of non-canopy and non-mangrove area, not ecological suitability.",
     "Mangrove and canopy contributions are calculated using a Shapley decomposition of the joint restoration welfare effect.",
-    "Panel A divides system-wide welfare changes by observed calibrated visitor-days at the affected park.",
-    "Black points show net welfare, including substitution and trip-frequency responses.",
+    "Panel (a) divides system-wide welfare changes by baseline calibrated visitor-days at the affected park.",
+    "Parentheses show baseline calibrated annual visitor-days at each intervention park. Black points show net welfare, including destination substitution and trip-frequency responses.",
     "Point estimates; no confidence intervals shown."
   )
 
@@ -1858,8 +1759,8 @@ local({ # Appendix - Welfare effects of expanding existing mangroves
     ) +
     scale_fill_manual(
       values=c(
-        Mangroves="#B46B55",
-        `Tree canopy`="#399980"
+        Mangroves=project_colors[["mangrove"]],
+        `Tree canopy`=project_colors[["canopy"]]
       )
     ) +
     scale_x_continuous(
@@ -1870,46 +1771,23 @@ local({ # Appendix - Welfare effects of expanding existing mangroves
           scales::breaks_extended(n=6)(limits)
         }
       },
-      labels=function(x) {
-        if(max(abs(x),na.rm=TRUE)>1e4) {
-          scales::label_dollar(
-            accuracy=1,
-            scale_cut=scales::cut_short_scale()
-          )(x)
-        } else {
-          scales::label_dollar(accuracy=.01)(x)
-        }
-      }
+      labels=scales::label_dollar(scale_cut=scales::cut_short_scale())
     ) +
     labs(
-      title="Recreational welfare effects of expanding existing mangroves",
-      subtitle="One additional hectare at each park; parentheses show calibrated annual visitor-days",
-      x="Change in recreational welfare",
+      title="Recreational welfare effects of one-hectare mangrove expansion",
+      x="Recreational welfare change",
       y=NULL,fill=NULL,
-      caption=caption
+      caption=project_caption(caption)
     ) +
-    theme_minimal(base_size=11) +
+    project_figure() +
     theme(
-      plot.title=element_text(face="bold",size=12),
       strip.text=element_text(face="bold"),
       axis.text.y=element_text(hjust=0),
       panel.grid.minor=element_blank(),
       legend.position="bottom",
-      plot.caption.position="plot",
-      plot.caption=element_text(hjust=0),
       panel.spacing.x=grid::unit(1.5,"lines")
     )
 
-  if(requireNamespace("ggtext",quietly=TRUE)) {
-    p<-p+theme(
-      plot.caption=ggtext::element_textbox_simple(
-        size=9,hjust=0,halign=0,
-        width=grid::unit(1,"npc")
-      )
-    )
-  } else {
-    p<-p+labs(caption=stringr::str_wrap(caption,width=115))
-  }
 
   print(p)
 })
@@ -1921,16 +1799,8 @@ local({ # Appendix - Trip-frequency regression table
     "waterfront_parks"=rum_results$models$waterfront$frequency_joint
   )
 
-  labels<-c(
-    monetary_iv_joint="Monetary inclusive value ($)",
-    log_income="Log median household income",
-    "(Intercept)"="Intercept"
-  )
+  labels<-project_frequency_labels
 
-  fmt<-function(x) {
-    ifelse(abs(x)<.01 & x!=0,sprintf("%.5f",x),
-           ifelse(abs(x)<.1 & x!=0,sprintf("%.4f",x),sprintf("%.3f",x)))
-  }
 
   d<-purrr::imap_dfr(models,\(fit,model) {
     ct<-fixest::coeftable(fit)
@@ -1943,13 +1813,7 @@ local({ # Appendix - Trip-frequency regression table
     )
   }) |>
     mutate(
-      stars=case_when(
-        p_value<.001~"***",
-        p_value<.01~"**",
-        p_value<.05~"*",
-        TRUE~""
-      ),
-      cell=paste0(fmt(estimate),stars," (",fmt(se),")")
+      cell=project_coefficient(estimate,se,p_value)
     ) |>
     dplyr::select(term,model,cell) |>
     pivot_wider(names_from=model,values_from=cell)
@@ -1980,7 +1844,7 @@ local({ # Appendix - Trip-frequency regression table
     gt::cols_label(
       all_origins="All origins",
       florida_origins="Florida origins",
-      waterfront_parks="Waterfront parks only"
+      waterfront_parks="Marine waterfront parks"
     ) |>
     gt::sub_missing(missing_text="") |>
     gt::cols_align("right",columns=-Characteristic) |>
@@ -2016,22 +1880,8 @@ local({ # Appendix - Estimation sample sensitivity of destination choice
     waterfront_parks=rum_results$tables$waterfront_coverage
   )
 
-  labels<-c(
-    travel_cost_dollars="Round-trip travel cost ($)",
-    mangrove_presence="Mangroves present",
-    log_mangrove_ha="Log(1 + mangrove ha)",
-    log_beach_ha="Log(1 + beach ha)",
-    tree_canopy_pct="Tree canopy (%)",
-    impervious_pct="Impervious cover (%)",
-    log_park_area="Log(park ha)",
-    sports_facilities="Sports facilities present",
-    marine_waterfront="Marine waterfront"
-  )
+  labels<-project_regression_labels
 
-  fmt<-function(x) {
-    ifelse(abs(x)<.01 & x!=0,sprintf("%.5f",x),
-           ifelse(abs(x)<.1 & x!=0,sprintf("%.4f",x),sprintf("%.3f",x)))
-  }
 
   d<-purrr::imap_dfr(models,\(fit,model) {
     ct<-fixest::coeftable(fit)
@@ -2044,13 +1894,7 @@ local({ # Appendix - Estimation sample sensitivity of destination choice
     )
   }) |>
     mutate(
-      stars=case_when(
-        p_value<.001~"***",
-        p_value<.01~"**",
-        p_value<.05~"*",
-        TRUE~""
-      ),
-      cell=paste0(fmt(estimate),stars," (",fmt(se),")")
+      cell=project_coefficient(estimate,se,p_value)
     ) |>
     dplyr::select(term,model,cell) |>
     pivot_wider(names_from=model,values_from=cell)
@@ -2059,11 +1903,11 @@ local({ # Appendix - Estimation sample sensitivity of destination choice
     left_join(d,by="term") |>
     mutate(waterfront_parks=if_else(term=="marine_waterfront","Not applicable",waterfront_parks))
 
-  obs<-tibble(term=c("Mangrove p-value","Observations (CBG–park pairs)","Origin CBGs","Parks in choice sets"))
+  obs<-tibble(term=c("Mangrove joint p-value","Observations (CBG–park pairs)","Origin CBGs","Parks in choice sets"))
   for(model in names(models)) {
     p<-joint_p[[model]]
     obs[[model]]<-c(
-      if(is.na(p)) "Unavailable" else if(p<.001) "<0.001" else sprintf("%.3f",p),
+      project_p_value(p),
       scales::comma(stats::nobs(models[[model]]),accuracy=1),
       scales::comma(coverage[[model]]$origin_cbgs,accuracy=1),
       scales::comma(coverage[[model]]$represented_parks,accuracy=1)
@@ -2076,19 +1920,19 @@ local({ # Appendix - Estimation sample sensitivity of destination choice
     gt::gt() |>
     gt::cols_label(
       all_origins="All origins",florida_origins="Florida origins",
-      waterfront_parks="Waterfront parks only"
+      waterfront_parks="Marine waterfront parks"
     ) |>
     gt::sub_missing(missing_text="") |>
     gt::cols_align("right",columns=-Characteristic) |>
     project_table(
-      title="Sensitivity of destination choice to estimation sample",
+      title="Sensitivity of destination-choice estimates to estimation sample",
       note=paste(
-        "All models include mangrove presence and log extent, use PPML with origin CBG fixed effects and standard errors clustered by origin CBG and park.",
+        "All models include mangrove presence and log mangrove area, use PPML with origin CBG fixed effects and standard errors clustered by origin CBG and park.",
         "The Florida model restricts origins to Florida CBGs.",
         "The waterfront model restricts alternatives to marine waterfront parks and retains origins with at least one observed visitor-day at a waterfront park in the estimation sample.",
         "The marine waterfront indicator is omitted from the restricted model because it is constant.",
         "Parks in choice sets counts distinct destinations represented in the estimation data, including unvisited alternatives.",
-        "The mangrove p-value is from a joint Wald test that both mangrove coefficients equal zero.",
+        "The mangrove joint p-value is from a joint Wald test that both mangrove coefficients equal zero.",
         "AIC is not compared across different samples. * p < 0.05; ** p < 0.01; *** p < 0.001."
       )
     )
@@ -2106,15 +1950,19 @@ local({ # Appendix - Frequency model fit
       .groups="drop"
     ) |>
     pivot_longer(c(Observed,Predicted),names_to="series",values_to="rate") |>
-    ggplot(aes(accessibility_decile,rate,linetype=series)) +
+    mutate(series=recode(series,Observed="Calibrated",Predicted="Predicted calibrated")) |>
+    ggplot(aes(accessibility_decile,rate,linetype=series,color=series,shape=series)) +
     geom_line() + geom_point() +
+    scale_color_manual(values=c(Calibrated=project_colors[["charcoal"]],
+                                `Predicted calibrated`=project_colors[["mobile"]])) +
+    scale_linetype_manual(values=c(Calibrated="solid",`Predicted calibrated`="dashed")) +
+    scale_shape_manual(values=c(Calibrated=16,`Predicted calibrated`=17)) +
     scale_x_continuous(breaks=1:10) +
-    labs(title="Annual visitation and recreation accessibility",
-         subtitle="Population-weighted visitor-day rates by monetary-accessibility decile",
+    labs(title="Trip-frequency model fit by recreational accessibility",
+         caption=project_caption("RUM estimation sample. Rates equal total calibrated or predicted calibrated visitor-days divided by the total residential population in each monetary inclusive value decile."),
          x="Accessibility decile (presence + extent model)",
-         y="Annual visitor-days per resident",linetype=NULL) +
-    theme_minimal(base_size=11) +
-    theme(plot.title=element_text(face="bold",size=12),legend.position="bottom")
+         y="Annual visitor-days per resident",linetype=NULL,color=NULL,shape=NULL) +
+    project_figure()
   print(d)
 })
 
@@ -2133,7 +1981,7 @@ local({ # Appendix - Welfare decomposition of mangrove restoration
     slice_head(n=10) |>
     mutate(
       site_label=paste0(
-        stringr::str_to_title(site_name)," (",
+        project_park_name(site_name)," (",
         scales::comma(calibrated_site_visitor_days,accuracy=1),")"
       ),
       site=factor(site_label,levels=rev(site_label))
@@ -2170,11 +2018,11 @@ local({ # Appendix - Welfare decomposition of mangrove restoration
 
   caption<-paste(
     "The ten feasible visited parks with the largest absolute annual welfare changes are shown.",
-    "Direct effect holds baseline destination choices fixed.",
+    "Direct destination effect holds baseline destination choices fixed.",
     "Substitution measures welfare recovered through destination adjustment.",
     "The trip-frequency adjustment accounts for changes in total recreation demand.",
-    "All components use model-predicted calibrated visitor-days.",
-    "Parentheses show observed baseline calibrated visitor-days at each park.",
+    "All components use predicted calibrated visitor-days.",
+    "Parentheses show baseline calibrated visitor-days at each park.",
     "Black points show net annual welfare.",
     "Point estimates; no confidence intervals shown."
   )
@@ -2196,64 +2044,34 @@ local({ # Appendix - Welfare decomposition of mangrove restoration
     ) +
     scale_fill_manual(
       values=c(
-        "Direct destination effect"="#B46B55",
-        "Destination substitution"="#399980",
-        "Trip-frequency adjustment"="#769BB7"
+        "Direct destination effect"=project_colors[["survey"]],
+        "Destination substitution"=project_colors[["mobile"]],
+        "Trip-frequency adjustment"=project_colors[["gray"]]
       )
     ) +
     scale_x_continuous(
       labels=scales::label_dollar(
-        accuracy=.01,
         scale_cut=scales::cut_short_scale()
       )
     ) +
     labs(
-      title="Welfare decomposition of mangrove restoration",
-      subtitle="One additional hectare at each park; black points indicate net annual welfare",
+      title="Behavioral decomposition of one-hectare mangrove restoration welfare",
       x="Annual welfare change ($)",
       y=NULL,fill=NULL,
-      caption=caption
+      caption=project_caption(caption)
     ) +
-    theme_minimal(base_size=11) +
+    project_figure() +
     theme(
-      plot.title=element_text(face="bold",size=12),
       panel.grid.minor=element_blank(),
-      legend.position="bottom",
-      plot.caption.position="plot",
-      plot.caption=element_text(hjust=0)
+      legend.position="bottom"
     )
 
-  if(requireNamespace("ggtext",quietly=TRUE)) {
-    p<-p+theme(
-      plot.caption=ggtext::element_textbox_simple(
-        size=9,hjust=0,halign=0,
-        width=grid::unit(1,"npc")
-      )
-    )
-  } else {
-    p<-p+labs(caption=stringr::str_wrap(caption,width=115))
-  }
 
   print(p)
 })
 
 local({ # Appendix - Comparative visitation regression table
-  labels<-c(
-    "(Intercept)"="Intercept",
-    travel_cost_dollars="Round-trip travel cost ($)",
-    mangrove_presence="Mangroves present",
-    log_mangrove_ha="Log(1 + mangrove ha)",
-    log_beach_ha="Log(1 + beach ha)",
-    tree_canopy_pct="Tree canopy (%)",
-    impervious_pct="Impervious cover (%)",
-    log_park_area="Log(park ha)",
-    sports_facilities="Sports facilities present",
-    marine_waterfront="Marine waterfront"
-  )
-  fmt<-function(x) {
-    ifelse(abs(x)<.01 & x!=0,sprintf("%.5f",x),
-           ifelse(abs(x)<.1 & x!=0,sprintf("%.4f",x),sprintf("%.3f",x)))
-  }
+  labels<-c("(Intercept)"="Intercept",project_regression_labels)
   fits<-visitation_comparison$models
   coefficients<-purrr::imap_dfr(fits,\(fit,model) {
       ct<-fixest::coeftable(fit)
@@ -2266,25 +2084,19 @@ local({ # Appendix - Comparative visitation regression table
       )
     }) |>
       mutate(
-        stars=case_when(
-          p_value<.001~"***",
-          p_value<.01~"**",
-          p_value<.05~"*",
-          TRUE~""
-        ),
-        cell=paste0(fmt(estimate),stars," (",fmt(se),")")
+        cell=project_coefficient(estimate,se,p_value)
       ) |>
       select(term,model,cell) |>
       pivot_wider(names_from=model,values_from=cell)
     rows<-names(labels)
     rows<-rows[rows %in% coefficients$term]
-    obs<-tibble(term=c("Origin CBG fixed effects","Observations","Mangrove p-value"))
+    obs<-tibble(term=c("Origin CBG fixed effects","Observations","Mangrove joint p-value"))
     for (model in names(fits)) {
       p<-visitation_comparison$joint_p[[model]]
       obs[[model]]<-c(
         if (model=="rum") "Yes" else "No",
         scales::comma(stats::nobs(fits[[model]]),accuracy=1),
-        if(is.na(p)) "Unavailable" else if(p<.001) "<0.001" else sprintf("%.3f",p)
+        project_p_value(p)
       )
     }
   d<-tibble(term=rows) |>
@@ -2296,11 +2108,11 @@ local({ # Appendix - Comparative visitation regression table
       select(Characteristic,rum,device,calibrated,social,grid) |>
     gt::gt() |>
     gt::cols_label(
-      rum="Mobile RUM",
-      device="Mobile PPML",
-      calibrated="Calibrated mobile PPML",
-      social="Social media PPML (parks)",
-      grid="Social media PPML (grid)"
+      rum=project_model_labels[["rum"]],
+      device=project_model_labels[["device"]],
+      calibrated=project_model_labels[["calibrated"]],
+      social=project_model_labels[["social"]],
+      grid=project_model_labels[["grid"]]
     ) |>
     gt::sub_missing(missing_text="") |>
     gt::cols_align("right",columns=-Characteristic) |>
@@ -2309,12 +2121,12 @@ local({ # Appendix - Comparative visitation regression table
       note=paste(
         "Mobile data: 2024. Social media: 2012–2017 annual-average Flickr and Twitter user-days,",
         "normalized separately and combined with equal platform weights.",
-        "All models use PPML with mangrove presence and log extent. RUM observations are CBG–park pairs, with standard errors clustered",
+        "All models use PPML with mangrove presence and log mangrove area. RUM observations are CBG–park pairs, with standard errors clustered",
         "by CBG and park; aggregate models use park or hexagon observations and heteroskedasticity-robust",
         "standard errors. Grid sports facilities indicate overlap with a park containing sports facilities;",
         "grid waterfront indicates shoreline intersecting or no more than 5 m from the cell. Equal grid cell area is",
         "absorbed by the intercept. Blank cells indicate omitted or dropped terms.",
-        "The mangrove p-value is from a joint Wald test that both coefficients equal zero;",
+        "The mangrove joint p-value is from a joint Wald test that both coefficients equal zero;",
         "it is unavailable if either mangrove coefficient is unidentified.",
         "* p < 0.05; ** p < 0.01; *** p < 0.001."
       )
@@ -2328,19 +2140,12 @@ local({ # Appendix - Mangrove functional-form comparison
   r<-rum_results$robustness
   stopifnot(nrow(r$welfare)==7L,"mangrove_p" %in% names(r$welfare))
 
-  fmt<-function(x) {
-    ifelse(abs(x)<.01 & x!=0,sprintf("%.5f",x),
-           ifelse(abs(x)<.1 & x!=0,sprintf("%.4f",x),sprintf("%.3f",x)))
-  }
 
   coefficients<-r$coefficients |>
     filter(term %in% c("travel_cost_dollars","mangrove_presence",
                        "log_mangrove_ha","mangrove_ha","mangrove_share")) |>
     mutate(
-      stars=case_when(
-        p_value<.001~"***",p_value<.01~"**",p_value<.05~"*",TRUE~""
-      ),
-      cell=paste0(fmt(estimate),stars," (",fmt(se),")"),
+      cell=project_coefficient(estimate,se,p_value),
       term=case_when(
         term=="travel_cost_dollars"~"travel_cost",
         term=="mangrove_presence"~"presence",
@@ -2352,11 +2157,7 @@ local({ # Appendix - Mangrove functional-form comparison
 
   d<-r$welfare |>
     left_join(coefficients,by=c("calibration","specification")) |>
-    mutate(mangrove_p=case_when(
-      is.na(mangrove_p)~"Unavailable",
-      mangrove_p<.001~"<0.001",
-      TRUE~sprintf("%.3f",mangrove_p)
-    ))
+    mutate(mangrove_p=project_p_value(mangrove_p))
 
   d<-d |>
     filter(calibration=="Baseline") |>
@@ -2369,7 +2170,7 @@ local({ # Appendix - Mangrove functional-form comparison
     gt::gt() |>
     gt::cols_label(
       specification="Specification",delta_aic="\u0394AIC",
-      travel_cost="Travel cost",presence="Mangrove presence",extent="Mangrove extent",
+      travel_cost="Round-trip travel cost ($)",presence="Mangrove presence",extent="Mangrove extent",
       mangrove_p="Mangrove p-value",
       median_mangrove_welfare_per_visit="Mangrove only, per visitor-day",
       median_welfare_per_visit="Restoration, per visitor-day",
@@ -2386,7 +2187,7 @@ local({ # Appendix - Mangrove functional-form comparison
                   locations=gt::cells_body(columns=delta_aic,rows=delta_aic==0)) |>
     gt::cols_align("right",columns=-specification) |>
     project_table(
-      title="Mangrove functional-form comparison",
+      title="Sensitivity to mangrove functional form",
       note=paste0(
         "All destination-choice models use uncalibrated device-day counts, PPML, origin CBG fixed effects, ",
         "the full park covariate set and standard errors clustered by origin CBG and park. Frequency and ",
@@ -2400,7 +2201,7 @@ local({ # Appendix - Mangrove functional-form comparison
         "does not establish ecological restoration suitability. Mangrove-only welfare holds canopy constant; ",
         "restoration converts one hectare of non-canopy area to mature mangrove canopy. Both include ",
         "destination substitution and trip-frequency responses. Per-visitor-day values divide system-wide ",
-        "welfare changes by observed calibrated baseline visitor-days at the affected park. ",
+        "welfare changes by baseline calibrated visitor-days at the affected park. ",
         "* p < 0.05; ** p < 0.01; *** p < 0.001."
       )
     )
@@ -2411,19 +2212,12 @@ local({ # Appendix - Visitation calibration comparison
   r<-rum_results$robustness
   stopifnot(nrow(r$welfare)==7L,"mangrove_p" %in% names(r$welfare))
 
-  fmt<-function(x) {
-    ifelse(abs(x)<.01 & x!=0,sprintf("%.5f",x),
-           ifelse(abs(x)<.1 & x!=0,sprintf("%.4f",x),sprintf("%.3f",x)))
-  }
 
   coefficients<-r$coefficients |>
     filter(term %in% c("travel_cost_dollars","mangrove_presence",
                        "log_mangrove_ha","mangrove_ha","mangrove_share")) |>
     mutate(
-      stars=case_when(
-        p_value<.001~"***",p_value<.01~"**",p_value<.05~"*",TRUE~""
-      ),
-      cell=paste0(fmt(estimate),stars," (",fmt(se),")"),
+      cell=project_coefficient(estimate,se,p_value),
       term=case_when(
         term=="travel_cost_dollars"~"travel_cost",
         term=="mangrove_presence"~"presence",
@@ -2435,11 +2229,7 @@ local({ # Appendix - Visitation calibration comparison
 
   d<-r$welfare |>
     left_join(coefficients,by=c("calibration","specification")) |>
-    mutate(mangrove_p=case_when(
-      is.na(mangrove_p)~"Unavailable",
-      mangrove_p<.001~"<0.001",
-      TRUE~sprintf("%.3f",mangrove_p)
-    ))
+    mutate(mangrove_p=project_p_value(mangrove_p))
 
   d<-d |>
     filter(specification=="Presence + extent") |>
@@ -2456,8 +2246,8 @@ local({ # Appendix - Visitation calibration comparison
     gt::gt() |>
     gt::cols_label(
       calibration="Calibration (choice / frequency)",visitor_days_millions="Annual visitor-days (millions)",
-      travel_cost="Travel cost",presence="Mangrove presence",extent="Log mangrove extent",
-      mangrove_p="Mangrove p-value",
+      travel_cost="Round-trip travel cost ($)",presence="Mangrove presence",extent="Log(1 + mangrove area in ha)",
+      mangrove_p="Mangrove joint p-value",
       median_mangrove_welfare_per_visit="Mangrove only, per visitor-day",
       median_welfare_per_visit="Restoration, per visitor-day",
       median_annual_welfare="Restoration, annual"
@@ -2475,7 +2265,7 @@ local({ # Appendix - Visitation calibration comparison
         "All models include mangrove presence and log(1 + hectares). Destination choice uses PPML with ",
         "origin CBG fixed effects, full park covariates and standard errors clustered by origin CBG and park. ",
         "Calibration is shown separately for destination choice and trip frequency; welfare uses the frequency ",
-        "calibration. Annual visitor-days refer to the entire modeled park system. The mangrove p-value is ",
+        "calibration. Annual visitor-days refer to the entire modeled park system. The mangrove joint p-value is ",
         "from a joint Wald test that both coefficients equal zero. ",
         "Welfare estimates are medians across ",r$n_parks,
         " independent one-hectare scenarios at visited marine waterfront parks with at least one hectare ",
@@ -2483,7 +2273,7 @@ local({ # Appendix - Visitation calibration comparison
         "does not establish ecological restoration suitability. Mangrove-only welfare holds canopy constant; ",
         "restoration converts one hectare of non-canopy area to mature mangrove canopy. Both include ",
         "destination substitution and trip-frequency responses. Per-visitor-day values divide system-wide ",
-        "welfare changes by observed calibrated baseline visitor-days at the affected park. ",
+        "welfare changes by baseline calibrated visitor-days at the affected park. ",
         "* p < 0.05; ** p < 0.01; *** p < 0.001."
       )
     )
@@ -2491,78 +2281,79 @@ local({ # Appendix - Visitation calibration comparison
 })
 
 # Travel stats viewer -----------------------------------------------------------
-cdf_df<-dfst |>
-  st_drop_geometry() |>
-  mutate(FEATUREID=as.character(FEATUREID),
-         Name=if_else(is.na(Name) | Name=="", "Unnamed site", Name),
-         site_label=paste0(Name, " [", FEATUREID, "]"),
-         distance_km=as.numeric(distance_m)/1000,
-         duration_min=as.numeric(duration_min)) |>
-  select(FEATUREID, Name, site_label, distance_km, duration_min) |>
-  filter(!is.na(FEATUREID), is.finite(distance_km), is.finite(duration_min))
-
-site_choices<-cdf_df |>
-  distinct(FEATUREID, site_label) |>
-  arrange(site_label) |>
-  select(site_label, FEATUREID) |>
-  deframe()
-
-
-ui<-fluidPage(
-  titlePanel("CDF viewer by site"),
-  sidebarLayout(
-    sidebarPanel(
-      selectizeInput("features", "Select site(s)", choices=site_choices, selected=head(site_choices, 1),
-                     multiple=TRUE, options=list(placeholder="Search by name or FEATUREID", maxItems=20)),
-      checkboxInput("overlay", "Overlay selected sites", value=TRUE),
-      checkboxInput("log_x", "Log-scale x-axis", value=FALSE),
-      sliderInput("min_n", "Minimum observations per site", min=1, max=1000, value=20, step=1)
-    ),
-    mainPanel(tabsetPanel(
-      tabPanel("Distance CDF", plotOutput("distance_plot", height="700px")),
-      tabPanel("Duration CDF", plotOutput("duration_plot", height="700px")),
-      tabPanel("Site summary", tableOutput("summary_table"))
-    ))
-  )
-)
-
-server<-function(input, output, session) {
-  
-  filtered_df<-reactive({
-    req(input$features)
-    cdf_df |> filter(FEATUREID %in% input$features) |> group_by(FEATUREID) |> filter(n() >= input$min_n) |> ungroup()
-  })
-  
-  make_cdf_plot<-function(df, var, x_lab) {
-    p<-ggplot(df, aes(x=.data[[var]], color=site_label)) +
-      stat_ecdf(linewidth=0.8) + labs(x=x_lab, y="Cumulative proportion", color="Site") + theme_bw()
-    if(!input$overlay) p<-p + facet_wrap(~site_label, scales="free_x") + theme(legend.position="none")
-    if(input$log_x) p<-p + scale_x_log10()
-    p
-  }
-  
-  output$distance_plot<-renderPlot({
-    make_cdf_plot(filtered_df() |> filter(distance_km > 0), "distance_km", "Distance (km)")
-  })
-  
-  output$duration_plot<-renderPlot({
-    make_cdf_plot(filtered_df() |> filter(duration_min > 0), "duration_min", "Duration (minutes)")
-  })
-  
-  output$summary_table<-renderTable({
-    filtered_df() |>
-      group_by(FEATUREID, Name, site_label) |>
-      summarise(n=n(),
-                distance_p25_km=quantile(distance_km, 0.25, na.rm=TRUE),
-                distance_median_km=median(distance_km, na.rm=TRUE),
-                distance_p75_km=quantile(distance_km, 0.75, na.rm=TRUE),
-                duration_p25=quantile(duration_min, 0.25, na.rm=TRUE),
-                duration_median=median(duration_min, na.rm=TRUE),
-                duration_p75=quantile(duration_min, 0.75, na.rm=TRUE),
-                .groups="drop") |>
-      arrange(site_label)
-  })
-}
-
-shinyApp(ui, server)
-
+# library(shiny)
+# cdf_df<-dfst |>
+#   st_drop_geometry() |>
+#   mutate(FEATUREID=as.character(FEATUREID),
+#          Name=if_else(is.na(Name) | Name=="", "Unnamed site", Name),
+#          site_label=paste0(project_park_name(Name), " [", FEATUREID, "]"),
+#          distance_km=as.numeric(distance_m)/1000,
+#          duration_min=as.numeric(duration_min)) |>
+#   select(FEATUREID, Name, site_label, distance_km, duration_min) |>
+#   filter(!is.na(FEATUREID), is.finite(distance_km), is.finite(duration_min))
+#
+# site_choices<-cdf_df |>
+#   distinct(FEATUREID, site_label) |>
+#   arrange(site_label) |>
+#   select(site_label, FEATUREID) |>
+#   deframe()
+#
+#
+# ui<-fluidPage(
+#   titlePanel("CDF viewer by site"),
+#   sidebarLayout(
+#     sidebarPanel(
+#       selectizeInput("features", "Select site(s)", choices=site_choices, selected=head(site_choices, 1),
+#                      multiple=TRUE, options=list(placeholder="Search by name or FEATUREID", maxItems=20)),
+#       checkboxInput("overlay", "Overlay selected sites", value=TRUE),
+#       checkboxInput("log_x", "Log-scale x-axis", value=FALSE),
+#       sliderInput("min_n", "Minimum observations per site", min=1, max=1000, value=20, step=1)
+#     ),
+#     mainPanel(tabsetPanel(
+#       tabPanel("Distance CDF", plotOutput("distance_plot", height="700px")),
+#       tabPanel("Duration CDF", plotOutput("duration_plot", height="700px")),
+#       tabPanel("Site summary", tableOutput("summary_table"))
+#     ))
+#   )
+# )
+#
+# server<-function(input, output, session) {
+#   
+#   filtered_df<-reactive({
+#     req(input$features)
+#     cdf_df |> filter(FEATUREID %in% input$features) |> group_by(FEATUREID) |> filter(n() >= input$min_n) |> ungroup()
+#   })
+#   
+#   make_cdf_plot<-function(df, var, x_lab) {
+#     p<-ggplot(df, aes(x=.data[[var]], color=site_label)) +
+#       stat_ecdf(linewidth=0.8) + labs(x=x_lab, y="Cumulative proportion", color="Site") + theme_bw()
+#     if(!input$overlay) p<-p + facet_wrap(~site_label, scales="free_x") + theme(legend.position="none")
+#     if(input$log_x) p<-p + scale_x_log10()
+#     p
+#   }
+#   
+#   output$distance_plot<-renderPlot({
+#     make_cdf_plot(filtered_df() |> filter(distance_km > 0), "distance_km", "Round-trip travel distance (km)")
+#   })
+#   
+#   output$duration_plot<-renderPlot({
+#     make_cdf_plot(filtered_df() |> filter(duration_min > 0), "duration_min", "Round-trip travel time (min)")
+#   })
+#   
+#   output$summary_table<-renderTable({
+#     filtered_df() |>
+#       group_by(FEATUREID, Name, site_label) |>
+#       summarise(n=n(),
+#                 distance_p25_km=quantile(distance_km, 0.25, na.rm=TRUE),
+#                 distance_median_km=median(distance_km, na.rm=TRUE),
+#                 distance_p75_km=quantile(distance_km, 0.75, na.rm=TRUE),
+#                 duration_p25=quantile(duration_min, 0.25, na.rm=TRUE),
+#                 duration_median=median(duration_min, na.rm=TRUE),
+#                 duration_p75=quantile(duration_min, 0.75, na.rm=TRUE),
+#                 .groups="drop") |>
+#       arrange(site_label)
+#   })
+# }
+#
+# shinyApp(ui, server)
+#
